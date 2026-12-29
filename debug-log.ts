@@ -10,6 +10,8 @@
 const STORAGE_KEY = "background-tray-debug-log";
 const MAX_LINES = 200;
 const MAX_LINE_LENGTH = 240;
+const FILE_NAME =
+	/\.(md|canvas|base|txt|json|js|pdf|png|ico|icns|jpe?g|gif|svg|webp|bmp)\b/i;
 
 export interface LogStore {
 	load(key: string): unknown;
@@ -70,7 +72,9 @@ export class DebugLog {
 		let name = "Error";
 		let message = "";
 		try {
-			if (e instanceof Error) name = e.name;
+			// Built-in names only: a custom name could say anything.
+			if (e instanceof Error && /^(Eval|Range|Reference|Syntax|Type|URI)Error$/.test(e.name))
+				name = e.name;
 			message = String((e as { message?: unknown })?.message ?? e);
 		} catch {
 			/* unprintable error → the name is enough */
@@ -79,6 +83,7 @@ export class DebugLog {
 		const lower = message.toLowerCase();
 		const unsafe =
 			/[\\/]/.test(message) ||
+			FILE_NAME.test(message) ||
 			this.secrets().some((s) => s && lower.includes(s.toLowerCase()));
 		return `${name}: ${unsafe ? "(details left out: they may contain a path or the vault name)" : message}`;
 	}
@@ -94,7 +99,8 @@ export class DebugLog {
 
 const TICK_MS = 60_000;
 const PROBE_MS = 1_000;
-const PAUSE_MS = 3 * TICK_MS;
+// Once-a-minute throttling alone stretches a check to 3 minutes; only longer gaps are real pauses.
+const PAUSE_MS = 5 * TICK_MS;
 const SLOW_PROBE_MS = 5_000;
 
 /*

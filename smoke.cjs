@@ -309,10 +309,12 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   remoteStub.callbackDelay=30; // the renderer hears about before-quit only AFTER beforeunload
   remoteStub.app._emit("before-quit");
   ok(p7.appQuitting===false && closeOnce()===false, "★app quit: close passes through even when beforeunload beats the before-quit message");
+  ok(p7.tray===null, "app quit: the tray icon goes with the window (another vault may keep the app alive)");
   await wait(45);
   ok(p7.appQuitting===true && closeOnce()===false, "app quit: a second close during the same quit passes through too");
   await wait(120);
   ok(p7.appQuitting===false && closeOnce()===true && (appEvents["before-quit"]||[]).length===1, "cancelled app quit: hiding on close resumes, one listener");
+  ok(p7.tray!==null, "cancelled app quit: the tray icon comes back");
   // Older Electron: listenerCount ignores the listener argument → the asynchronous flag still works.
   delete remoteStub.callbackDelay; const realCount=remoteStub.app.listenerCount;
   remoteStub.app.listenerCount=(ev)=>(appEvents[ev]||[]).length+1;
@@ -322,6 +324,31 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   remoteStub.app.listenerCount=realCount;
   p7.onunload();
   ok((appEvents["before-quit"]||[]).length===0 && p7.appQuitTimer===null, "onunload: before-quit listener and timer removed (zero leaks)");
+
+  // A cancelled Quit completely on the last vault restores the tray AND hiding on close together.
+  otherVaultPresent=false; log.cancelClose=true;
+  global.setTimeout=(fn,ms,...a)=>realSetTimeout(fn, ms===5000?30:ms, ...a);
+  const p7b = new PluginClass(app, {id:"background-tray"}); await p7b.onload();
+  p7b.quitCompletely(); ok(closeOnce()===false, "Quit completely on the last vault: close passes through");
+  await wait(80);
+  ok(p7b.tray!==null && closeOnce()===true && p7b.appQuitTimer===null, "cancelled Quit completely: tray and hiding on close come back at the same moment");
+  p7b.onunload(); otherVaultPresent=true; log.cancelClose=false; log.closeAttempted=false; global.setTimeout=realSetTimeout;
+  // before-quit was sent, the plugin is switched off, then the message arrives.
+  remoteStub.callbackDelay=20;
+  const p7c = new PluginClass(app, {id:"background-tray"}); await p7c.onload(); p7c.setDebugLog(true);
+  remoteStub.app._emit("before-quit"); p7c.onunload(); storage.clear();
+  await wait(50); delete remoteStub.callbackDelay;
+  ok(p7c.appQuitTimer===null && storage.size===0, "a before-quit message that arrives after unload does nothing");
+  // Switched off while the settings are still loading.
+  const p7d = new PluginClass(app, {id:"background-tray"}); let finishLoad; p7d.loadData=()=>new Promise(r=>{finishLoad=r;});
+  const pending=p7d.onload(); let threw=false; try { p7d.onunload(); } catch { threw=true; }
+  ok(!threw, "unload before the settings are loaded does not throw"); finishLoad({}); await pending; p7d.onunload();
+  // remote loads, but every access to app throws.
+  const appDesc=Object.getOwnPropertyDescriptor(remoteStub,"app"), realCurrent=remoteStub.getCurrentWindow, quiet=console.error;
+  Object.defineProperty(remoteStub,"app",{configurable:true,get(){throw new Error("remote disabled");}}); remoteStub.getCurrentWindow=()=>{throw new Error("remote disabled");}; console.error=()=>{};
+  const p7e = new PluginClass(app, {id:"background-tray"}); let loadThrew=false; try { await p7e.onload(); } catch { loadThrew=true; }
+  ok(!loadThrew && p7e._tabs.length===1, "remote access disabled: the settings tab is still there"); try { p7e.onunload(); } catch { ok(false,"unload with remote disabled throws"); }
+  Object.defineProperty(remoteStub,"app",appDesc); remoteStub.getCurrentWindow=realCurrent; console.error=quiet;
 
   // ── debug log ──
   const KEY="background-tray-debug-log";
@@ -339,6 +366,7 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   p8.logError("one", new Error("ENOENT: no such file, open 'C:\\Users\\someone\\SecretVault\\Diary.md'"));
   p8.logError("path", new Error("cannot read D:\\Private\\plan.md"));
   p8.logError("url", new Error("cannot read /home/me/plan.md"));
+  p8.logError("file", new Error("cannot read Diary.md")); const odd=new Error("x"); odd.name="SecretVaultError"; p8.logError("name", odd);
   p8.logError("two", new TypeError("cannot open secretvault"));
   p8.logError("three", new Error("Object has been destroyed\n    at C:\\Users\\someone\\main.js:1"));
   p8.logError("four", undefined);
@@ -365,6 +393,13 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   const watched=JSON.parse(storage.get(KEY)).join("\n");
   ok(watched.split("no activity for ").length===2 && /no activity for 600/.test(watched), "a long pause while hidden is logged once");
   ok(watched.split("timers are slowed down").length===2 && /slowest 1 s timer 59/.test(watched), "slowed-down timers are logged once and summarised on show");
+  // Once-a-minute throttling: tick to tick just over 3 minutes is a slowdown, not a sleeping PC.
+  skew=0; Date.now=()=>realNow()+skew; const before=JSON.parse(storage.get(KEY)).filter(l=>/no activity/.test(l)).length;
+  global.setTimeout=(fn,ms)=>realSetTimeout(()=>{ if(ms===1000) skew+=60000; if(ms===60000) skew+=120005; fn(); }, ms>=1000?3:ms);
+  p9.hideWindow(); await wait(80); p9.showWindow(); global.setTimeout=realSetTimeout; Date.now=realNow;
+  ok(JSON.parse(storage.get(KEY)).filter(l=>/no activity/.test(l)).length===before, "throttled timers are not reported as a sleeping PC");
+  const realHide=fakeWin.hide; fakeWin.hide=()=>{throw new Error("Object has been destroyed");}; p9.hideWindow(); fakeWin.hide=realHide;
+  ok(!p9.hiddenMonitor.active && /hiding the window failed: Error: Object has been destroyed/.test(storage.get(KEY)), "a hide that fails is logged as an error, not as hidden");
   p9.hideWindow(); p9.setDebugLog(false);
   ok(!storage.has(KEY) && !p9.hiddenMonitor.active, "turning the log off deletes it and stops the watch");
   p9.onunload();

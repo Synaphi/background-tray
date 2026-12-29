@@ -176,7 +176,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 	private windowOpenWrapper: typeof window.open | null = null;
 
 	async onload() {
-		await this.loadSettings();
+		// Before the first await: onunload needs both, even if the plugin is switched off right away.
 		this.debugLog = new DebugLog(
 			{
 				load: (key) => this.app.loadLocalStorage(key),
@@ -185,6 +185,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 			() => [this.resolveVaultName()]
 		);
 		this.hiddenMonitor = new HiddenWindowMonitor(this.debugLog);
+
+		await this.loadSettings();
 		this.debugLog.add(`plugin loaded (${this.describeSettings()})`);
 
 		this.remote = getRemote();
@@ -282,10 +284,10 @@ export default class BackgroundTrayPlugin extends Plugin {
 	// removes the listener inside the main process the moment before-quit fires, so asking whether
 	// it is still registered gives a synchronous, race-free answer.
 	private registerAppQuitWatch() {
-		const app = this.remote?.app;
-		if (!app || typeof app.once !== "function") return;
 		this.removeAppQuitWatch(); // guard against duplicate registration
 		const handler = () => {
+			// A message already on its way when the watch was removed (plugin off, or re-armed).
+			if (this.appQuitHandler !== handler) return;
 			this.appQuitting = true;
 			this.debugLog.add("Obsidian is quitting");
 			if (this.appQuitTimer) clearTimeout(this.appQuitTimer);
@@ -293,9 +295,12 @@ export default class BackgroundTrayPlugin extends Plugin {
 			this.appQuitTimer = setTimeout(() => {
 				this.debugLog.add("the quit was cancelled: hiding on close again");
 				this.registerAppQuitWatch();
+				if (this.settings.createTrayIcon && !this.tray) void this.createTray();
 			}, APP_QUIT_GRACE_MS);
 		};
 		try {
+			const app = this.remote?.app;
+			if (!app || typeof app.once !== "function") return;
 			app.once("before-quit", handler);
 			this.appQuitHandler = handler;
 		} catch (e) {
@@ -356,6 +361,10 @@ export default class BackgroundTrayPlugin extends Plugin {
 				// We are hiding, not quitting; that hook still runs on a real quit.
 				e.stopImmediatePropagation();
 				this.hideWindow(); // hide to the tray
+			} else if (this.isAppQuitting()) {
+				// The app can outlive this window (another vault may refuse to close). Its tray icon
+				// would stay behind with nobody to answer the clicks.
+				this.destroyTray();
 			}
 		};
 		// capture: fires before Obsidian's (bubble-phase) onbeforeunload, so the veto above wins.
@@ -657,7 +666,12 @@ export default class BackgroundTrayPlugin extends Plugin {
 	}
 
 	private removeSingleInstance() {
-		const app = this.remote?.app;
+		let app: ElectronApp | undefined;
+		try {
+			app = this.remote?.app;
+		} catch {
+			/* remote access disabled → nothing was registered */
+		}
 		if (app) {
 			try {
 				if (this.secondInstanceHandler)
@@ -878,9 +892,11 @@ export default class BackgroundTrayPlugin extends Plugin {
 	showWindow() {
 		const win = this.win;
 		if (!win) return;
+		let shown = false;
 		try {
 			if (win.isMinimized()) win.restore();
 			win.show();
+			shown = true;
 		} catch (e) {
 			this.debugLog.error("showing the window failed", e);
 		}
@@ -890,6 +906,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		} catch (e) {
 			this.debugLog.error("focusing the window failed", e);
 		}
+		if (!shown) return;
 		const summary = this.hiddenMonitor.stop();
 		this.debugLog.add(summary ? `window shown (${summary})` : "window shown");
 	}
@@ -904,10 +921,10 @@ export default class BackgroundTrayPlugin extends Plugin {
 			// One close reaches this twice (beforeunload, then the close event): log it once.
 			if (!this.hiddenMonitor.active)
 				this.debugLog.add("window hidden to the tray");
+			this.hiddenMonitor.start();
 		} catch (e) {
 			this.debugLog.error("hiding the window failed", e);
 		}
-		this.hiddenMonitor.start();
 	}
 
 	private isLastVaultWindow(): boolean {
@@ -952,6 +969,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 					this.closeRecoveryTimer = null;
 					if (win.isDestroyed()) return;
 					this.reallyQuitting = false;
+					// On the last vault this went through app.quit(): forget that quit as well.
+					this.registerAppQuitWatch();
 					this.debugLog.add("Quit completely did not finish: tray restored");
 					if (this.settings.createTrayIcon) void this.createTray();
 				}, 5000);
