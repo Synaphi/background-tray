@@ -16,7 +16,7 @@ let notices=[]; class Notice { constructor(m){ notices.push(m); } }
 const obsidianStub = { Plugin, PluginSettingTab, Setting, Notice, App: class {} };
 
 // ── @electron/remote stub ──
-const log = { listeners:{}, hidden:0, shown:0, focused:0, trayCreated:0, trayDestroyed:0, prevented:0, quit:0, appQuit:0, closeSeq:[], iconPaths:[], cancelClose:false, closeAttempted:false };
+const log = { listeners:{}, hidden:0, shown:0, focused:0, trayCreated:0, trayDestroyed:0, prevented:0, quit:0, appQuit:0, closeSeq:[], iconPaths:[], cancelClose:false, closeAttempted:false, skipTaskbar:false, skipTaskbarCalls:0, focusable:true };
 const fakeWin = {
   _visible:true, _min:false,
   on(ev,fn){ (log.listeners[ev]=log.listeners[ev]||[]).push(fn); },
@@ -26,7 +26,11 @@ const fakeWin = {
   showInactive(){ this._visible=true; log.shownInactive=(log.shownInactive||0)+1; },
   focus(){ log.focused++; },
   isVisible(){ return this._visible; }, isMinimized(){ return this._min; }, restore(){ this._min=false; },
-  close(){ log.quit++; log.closeAttempted=true; log.closeSeq.push("win.close"); }, setSkipTaskbar(){}, isDestroyed(){ return log.closeAttempted&&!log.cancelClose; }, id:1,
+  close(){ log.quit++; log.closeAttempted=true; log.closeSeq.push("win.close"); },
+  setSkipTaskbar(v){ log.skipTaskbar=v; log.skipTaskbarCalls++; },
+  isFocusable(){ return log.focusable; },
+  setFocusable(v){ log.focusable=v; },
+  isDestroyed(){ return log.closeAttempted&&!log.cancelClose; }, id:1,
 };
 class Tray { constructor(i){ this.icon=i; log.trayCreated++; } setToolTip(t){ log.tooltip=t; } setContextMenu(){} on(){} destroy(){ log.trayDestroyed++; log.closeSeq.push("tray.destroy"); } }
 const Menu = { buildFromTemplate(t){ log.menuTemplate=t; return {_t:t}; } };
@@ -290,6 +294,90 @@ const p = new PluginClass(app, { id:"background-tray" });
   log.closeSeq=[]; p6.relaunch();
   ok(log.closeSeq.join(">")==="picker.destroy>emit:before-quit>app.relaunch>app.exit", "relaunch: destroy hidden picker → before-quit → relaunch → exit (order verified)");
   p6.onunload();
+
+  // ── start-hidden launch flag (--hidden) ──
+  const resetStartHiddenConsumed = () => {
+    delete remoteStub.app.__backgroundTrayStartHiddenConsumed;
+    if (remoteStub.process) delete remoteStub.process.__backgroundTrayStartHiddenConsumed;
+    delete globalThis.__backgroundTrayStartHiddenConsumed;
+  };
+  const origRemoteProcess = remoteStub.process;
+  const origWinShow = fakeWin.show;
+  const origWinShowInactive = fakeWin.showInactive;
+  const origWinRequire = global.window.require;
+  const origSkipCalls = () => log.skipTaskbarCalls;
+
+  resetStartHiddenConsumed();
+  log.closeAttempted = false;
+  log.cancelClose = false;
+  remoteStub.process = { argv: ["obsidian", "--hidden"] };
+  fakeWin._visible = true;
+  log.skipTaskbar = false;
+  log.focusable = true;
+  const hiddenBeforeSH = log.hidden;
+  const pHidden = new PluginClass(app, { id: "background-tray" });
+  await pHidden.onload();
+  ok(log.hidden >= hiddenBeforeSH + 1 && fakeWin._visible === false, "start-hidden: hides the window on launch with --hidden");
+  ok(log.skipTaskbar === true && log.focusable === false, "start-hidden: skips taskbar and makes window unfocusable while guarded");
+  ok(fakeWin.show === origWinShow && fakeWin.showInactive === origWinShowInactive, "start-hidden: does not monkey-patch win.show / win.showInactive on the remote proxy");
+  ok((log.listeners["show"] || []).length === 1 && (log.listeners["ready-to-show"] || []).length === 1, "start-hidden: registers show and ready-to-show listeners");
+  const hiddenBeforeShowEv = log.hidden;
+  (log.listeners["ready-to-show"] || []).slice().forEach(fn => fn());
+  (log.listeners["show"] || []).slice().forEach(fn => fn());
+  ok(log.hidden === hiddenBeforeShowEv + 2, "start-hidden: re-hides the window when ready-to-show / show fires");
+
+  // Re-enabling the plugin while --hidden is still in argv must NOT hide again.
+  pHidden.showWindow();
+  ok(fakeWin._visible === true && log.skipTaskbar === false && log.focusable === true, "start-hidden: showWindow releases guard and restores taskbar/focusable");
+  ok((log.listeners["show"] || []).length === 0 && (log.listeners["ready-to-show"] || []).length === 0, "start-hidden: showWindow removes show and ready-to-show listeners");
+  ok(pHidden.startHiddenTimer === null, "start-hidden: showWindow clears the grace timer");
+  const skipBeforeNoop = origSkipCalls();
+  pHidden.releaseStartHiddenGuard();
+  ok(origSkipCalls() === skipBeforeNoop, "start-hidden: releaseStartHiddenGuard is a no-op when no guard is active");
+  pHidden.onunload();
+
+  const hiddenBeforeReenable = log.hidden;
+  const pReenable = new PluginClass(app, { id: "background-tray" });
+  await pReenable.onload();
+  ok(log.hidden === hiddenBeforeReenable && fakeWin._visible === true, "start-hidden: re-enabling the plugin does not hide again (flag consumed once)");
+  pReenable.onunload();
+
+  // Opening a second vault while --hidden is still in argv must NOT hide the second vault window.
+  const hiddenBeforeSecondVault = log.hidden;
+  const pSecondVault = new PluginClass(mkApp({ getName(){ return "SecondVault"; }, adapter:{} }), { id: "background-tray" });
+  await pSecondVault.onload();
+  ok(log.hidden === hiddenBeforeSecondVault && fakeWin._visible === true, "start-hidden: opening another vault does not hide again");
+  pSecondVault.onunload();
+
+  // Fallback to window.require("node:process").argv when remote.process is unavailable.
+  resetStartHiddenConsumed();
+  remoteStub.process = undefined;
+  global.window.require = (id) => id === "node:process" ? { argv: ["obsidian", "--hidden"] } : origWinRequire(id);
+  const hiddenBeforeFallback = log.hidden;
+  const pArgvFallback = new PluginClass(app, { id: "background-tray" });
+  await pArgvFallback.onload();
+  ok(log.hidden >= hiddenBeforeFallback + 1 && fakeWin._visible === false, "start-hidden: falls back to require('node:process').argv when remote.process is absent");
+  pArgvFallback.onunload();
+  global.window.require = origWinRequire;
+
+  // If the tray icon cannot be created, showWindow() must bring the window back.
+  resetStartHiddenConsumed();
+  log.closeAttempted = false;
+  log.cancelClose = false;
+  remoteStub.process = { argv: ["obsidian", "--hidden"] };
+  fakeWin._visible = true;
+  const origTray = remoteStub.Tray;
+  remoteStub.Tray = function() { throw new Error("no tray"); };
+  const shownBeforeNoTray = log.shown;
+  const pNoTray = new PluginClass(app, { id: "background-tray" });
+  await pNoTray.onload();
+  ok(pNoTray.tray === null && log.shown > shownBeforeNoTray && fakeWin._visible === true, "start-hidden: restores and shows the window if tray creation fails");
+  pNoTray.onunload();
+
+  remoteStub.Tray = origTray;
+  remoteStub.process = origRemoteProcess;
+  resetStartHiddenConsumed();
+
   console.log(fail===0 ? "\nALL PASS" : `\n${fail} FAIL`);
   process.exit(fail===0?0:1);
 })();

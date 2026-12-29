@@ -167,8 +167,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 	// asked for yet. Guards against the compositor/Electron showing the window again.
 	private startHiddenPending = false;
 	private startHiddenShowGuard: (() => void) | null = null;
-	// Original win.show / win.showInactive while start-hidden is in force (restored on release).
-	private startHiddenRestoreShow: (() => void) | null = null;
+	// Grace timer that releases the start-hidden guard if nothing asks for the window.
+	private startHiddenTimer: number | null = null;
 	// Focusable state to put back when the window is first shown (undefined = untouched).
 	private startHiddenWasFocusable: boolean | undefined = undefined;
 
@@ -213,8 +213,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 		if (this.settings.createTrayIcon) await this.createTray();
 
 		// Start hidden was applied above; if the tray icon could not be created there is no way
-		// back, so give the window back instead of leaving an invisible process.
-		if (startHidden && !this.tray) this.releaseStartHiddenGuard();
+		// back, so restore and show the window instead of leaving an invisible process.
+		if (startHidden && !this.tray) this.showWindow();
 
 		// In some environments app.vault.getName() is still empty during onload → resolve the vault
 		// name again once the layout is ready and re-apply the tray labels.
@@ -783,9 +783,51 @@ export default class BackgroundTrayPlugin extends Plugin {
 
 	// ── Window actions ───────────────────────────────
 	// ── Start hidden ─────────────────────────────────
+	private static readonly START_HIDDEN_CONSUMED_KEY =
+		"__backgroundTrayStartHiddenConsumed";
+
+	private isStartHiddenConsumed(): boolean {
+		const key = BackgroundTrayPlugin.START_HIDDEN_CONSUMED_KEY;
+		const holders: unknown[] = [this.remote?.app, this.remote?.process, globalThis];
+		for (const holder of holders) {
+			try {
+				if (holder && (holder as Record<string, unknown>)[key] === true) {
+					return true;
+				}
+			} catch {
+				/* unreadable proxy/object → keep checking */
+			}
+		}
+		return false;
+	}
+
+	private markStartHiddenConsumed(): void {
+		const key = BackgroundTrayPlugin.START_HIDDEN_CONSUMED_KEY;
+		// Prefer a main-process object so the flag is shared across all vault windows and
+		// survives plugin disable/re-enable. Also mark globalThis as a local fallback.
+		const holder = (this.remote?.app ?? this.remote?.process) as
+			| Record<string, unknown>
+			| undefined;
+		if (holder) {
+			try {
+				holder[key] = true;
+			} catch {
+				/* frozen/readonly remote object */
+			}
+		}
+		try {
+			(globalThis as unknown as Record<string, unknown>)[key] = true;
+		} catch {
+			/* ignore */
+		}
+	}
+
 	// Launched with the flag (e.g. --hidden from an autostart entry)? Then boot into the tray.
+	// Only applies once per Obsidian launch so re-enabling the plugin or opening another vault
+	// will not hide the window again.
 	private isStartHiddenRequested(): boolean {
 		if (!this.settings.startHidden) return false;
+		if (this.isStartHiddenConsumed()) return false;
 		const flag = (this.settings.startHiddenFlag || "--hidden").trim();
 		if (!flag) return false;
 		let argv: string[] = [];
@@ -797,20 +839,27 @@ export default class BackgroundTrayPlugin extends Plugin {
 		// Fallback for builds where the main-process process object is not exposed.
 		if (argv.length === 0) {
 			try {
-				argv = (window as unknown as { require?: (id: string) => unknown })
-					.require?.("node:process") as unknown as string[];
+				const proc = (
+					window as unknown as {
+						require?: (id: string) => { argv?: string[] };
+					}
+				).require?.("node:process");
+				argv = proc?.argv ?? [];
 			} catch {
 				/* no node integration in the renderer */
 			}
 		}
 		if (!Array.isArray(argv)) return false;
-		return argv.includes(flag);
+		if (!argv.includes(flag)) return false;
+		this.markStartHiddenConsumed();
+		return true;
 	}
 
 	// Hide the window as early as possible and keep it hidden until the user asks for it
-	// (tray click, command, second launch). On most platforms Electron has already shown the
-	// window by the time a renderer plugin loads, so the first hide() can land one frame late;
-	// the guards below catch every later show/ready-to-show so it stays down.
+	// (tray click, command, second launch). Because a renderer plugin cannot patch main-process
+	// BrowserWindow.show() through @electron/remote (overriding win.show only mutates the
+	// renderer's proxy wrapper), we hide immediately, drop it from the taskbar, make it
+	// unfocusable, and listen for main-process ready-to-show / show events to re-hide it.
 	private applyStartHidden() {
 		const win = this.win;
 		if (!win) return;
@@ -844,11 +893,6 @@ export default class BackgroundTrayPlugin extends Plugin {
 			/* unsupported on some platforms */
 		}
 
-		// ★ The reliable half: Electron/Obsidian call show() on their own schedule while the
-		// window is being set up, and a hide() races them. Swallow those calls instead for as
-		// long as start-hidden is in force; showWindow() puts the real methods back.
-		this.startHiddenRestoreShow = this.suppressShowCalls(win);
-
 		this.startHiddenShowGuard = hide;
 		try {
 			win.on("ready-to-show", this.startHiddenShowGuard);
@@ -857,53 +901,29 @@ export default class BackgroundTrayPlugin extends Plugin {
 			console.error("Background Tray: failed to guard the start-hidden window", e);
 			this.startHiddenShowGuard = null;
 		}
-		// A slow machine can paint well after onload; stop guarding and let it be visible.
-		window.setTimeout(() => this.releaseStartHiddenGuard(), 10000);
-	}
-
-	// Replace win.show / win.showInactive with no-ops while start-hidden is in force.
-	// Returns a function that puts the originals back. Every Electron call is wrapped: a
-	// failure here must never leave the window unreachable.
-	private suppressShowCalls(win: ElectronWindow): (() => void) | null {
-		const target = win as unknown as {
-			show?: () => void;
-			showInactive?: () => void;
-		};
-		const originalShow = target.show;
-		const originalShowInactive = target.showInactive;
-		if (typeof originalShow !== "function") return null;
-
-		const recover = () => {
-			try {
-				target.show = originalShow;
-				if (typeof originalShowInactive === "function")
-					target.showInactive = originalShowInactive;
-			} catch {
-				/* freeze/readonly → nothing else we can do */
-			}
-		};
-
-		try {
-			target.show = () => {
-				/* swallowed: launched hidden */
-			};
-			target.showInactive = () => {
-				/* swallowed: launched hidden */
-			};
-		} catch (e) {
-			console.error("Background Tray: could not suppress window show()", e);
-			return null;
-		}
-		return recover;
+		// A slow machine can paint well after onload; stop guarding and release the timer.
+		if (this.startHiddenTimer) clearTimeout(this.startHiddenTimer);
+		this.startHiddenTimer = window.setTimeout(
+			() => this.releaseStartHiddenGuard(),
+			10000
+		);
 	}
 
 	// The user asked for the window (or the grace period expired): stop forcing it hidden.
 	private releaseStartHiddenGuard() {
+		if (
+			!this.startHiddenPending &&
+			!this.startHiddenTimer &&
+			!this.startHiddenShowGuard &&
+			this.startHiddenWasFocusable === undefined
+		) {
+			return;
+		}
 		this.startHiddenPending = false;
-		// Give the real show()/showInactive() back BEFORE anything tries to show the window.
-		const restore = this.startHiddenRestoreShow;
-		this.startHiddenRestoreShow = null;
-		if (restore) restore();
+		if (this.startHiddenTimer) {
+			clearTimeout(this.startHiddenTimer);
+			this.startHiddenTimer = null;
+		}
 		try {
 			this.win?.setSkipTaskbar(false);
 		} catch {
