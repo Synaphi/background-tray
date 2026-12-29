@@ -11,7 +11,7 @@ class Plugin {
   async saveData(d){ this._data=d; }
 }
 class PluginSettingTab { constructor(app,plugin){ this.app=app; this.plugin=plugin; this.containerEl={empty(){},}; } }
-class Setting { constructor(){} setName(){return this;} setDesc(){return this;} addToggle(cb){cb({setValue(){return this;},onChange(){return this;}});return this;} addText(cb){cb({setPlaceholder(){return this;},setValue(){return this;},onChange(){return this;}});return this;} }
+class Setting { constructor(){} setName(){return this;} setDesc(){return this;} addToggle(cb){cb({setValue(){return this;},onChange(){return this;}});return this;} addButton(cb){cb({setButtonText(){return this;},onClick(){return this;}});return this;} addText(cb){cb({setPlaceholder(){return this;},setValue(){return this;},onChange(){return this;}});return this;} }
 let notices=[]; class Notice { constructor(m){ notices.push(m); } }
 const obsidianStub = { Plugin, PluginSettingTab, Setting, Notice, App: class {} };
 
@@ -43,7 +43,11 @@ const remoteStub = { getCurrentWindow(){ return fakeWin; }, Tray, Menu, nativeIm
   async getFileIcon(path){ log.iconPaths.push(path); return fileIconFactory(path); },
   prependListener(ev,fn){ (appEvents[ev]=appEvents[ev]||[]).unshift(fn); },
   on(ev,fn){ (appEvents[ev]=appEvents[ev]||[]).push(fn); },
-  removeListener(ev,fn){ appEvents[ev]=(appEvents[ev]||[]).filter(f=>f!==fn); },
+  // Like the real main process: once() drops the listener the moment the event fires, while the
+  // renderer callback may only run later (callbackDelay simulates that asynchronous message).
+  once(ev,fn){ const w=(...a)=>{ remoteStub.app.removeListener(ev,w); if(remoteStub.callbackDelay===undefined) fn(...a); else setTimeout(()=>fn(...a), remoteStub.callbackDelay); }; w.listener=fn; (appEvents[ev]=appEvents[ev]||[]).push(w); },
+  listenerCount(ev,fn){ const l=appEvents[ev]||[]; return fn ? l.filter(f=>f===fn||f.listener===fn).length : l.length; },
+  removeListener(ev,fn){ appEvents[ev]=(appEvents[ev]||[]).filter(f=>f!==fn&&f.listener!==fn); },
   _emit(ev,...args){ (appEvents[ev]||[]).slice().forEach(fn=>fn(...args)); },
 } };
 
@@ -73,9 +77,10 @@ global.window = {
 global.document = { title: "Some note - TitleVault - Obsidian v1.12.0" };
 
 const PluginClass = require("./main.js").default || require("./main.js");
-const mkApp = (vault) => ({ vault, workspace:{ onLayoutReady(cb){ cb(); }, floatingSplit:{ children:[] } }, setting:{ popout:null } });
+const storage = new Map(); // app.saveLocalStorage: per device, survives the plugin instance
+const mkApp = (vault) => ({ loadLocalStorage(k){ const v=storage.get(k); return v===undefined?null:JSON.parse(v); }, saveLocalStorage(k,v){ if(v) storage.set(k,JSON.stringify(v)); else storage.delete(k); }, vault, workspace:{ onLayoutReady(cb){ cb(); }, floatingSplit:{ children:[] } }, setting:{ popout:null } });
 const app = mkApp({ getName(){ return "TestVault"; }, adapter:{ getBasePath(){ return "C:\\Obsidian\\TestVault"; } } });
-const p = new PluginClass(app, { id:"background-tray" });
+const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
 
 (async () => {
   let fail=0; const ok=(c,m)=>{ console.log((c?"  PASS":"  FAIL")+" — "+m); if(!c)fail++; };
@@ -290,6 +295,84 @@ const p = new PluginClass(app, { id:"background-tray" });
   log.closeSeq=[]; p6.relaunch();
   ok(log.closeSeq.join(">")==="picker.destroy>emit:before-quit>app.relaunch>app.exit", "relaunch: destroy hidden picker → before-quit → relaunch → exit (order verified)");
   p6.onunload();
+
+  // ── issue #7: the app itself quitting (Cmd+Q, log out, shut down) must never be vetoed ──
+  const realSetTimeout=global.setTimeout;
+  const wait=(ms)=>new Promise(r=>realSetTimeout(r,ms));
+  const closeOnce=()=>{ let veto=false; const h0=log.hidden; (_winListeners["beforeunload"]||[]).forEach(fn=>fn({preventDefault(){veto=true;},stopImmediatePropagation(){}})); (log.listeners["close"]||[]).forEach(fn=>fn({preventDefault(){veto=true;}})); return veto||log.hidden!==h0; };
+  log.closeAttempted=false;
+  const p7 = new PluginClass(app, {id:"background-tray"}); await p7.onload();
+  ok((appEvents["before-quit"]||[]).length===1, "watches before-quit exactly once");
+  ok(closeOnce()===true, "plain close: still hidden to the tray");
+  ok((appEvents["before-quit"]||[]).length===1, "plain close is not mistaken for a quit");
+  global.setTimeout=(fn,ms,...a)=>realSetTimeout(fn, ms===10000?60:ms, ...a); // shorten the grace period
+  remoteStub.callbackDelay=30; // the renderer hears about before-quit only AFTER beforeunload
+  remoteStub.app._emit("before-quit");
+  ok(p7.appQuitting===false && closeOnce()===false, "★app quit: close passes through even when beforeunload beats the before-quit message");
+  await wait(45);
+  ok(p7.appQuitting===true && closeOnce()===false, "app quit: a second close during the same quit passes through too");
+  await wait(120);
+  ok(p7.appQuitting===false && closeOnce()===true && (appEvents["before-quit"]||[]).length===1, "cancelled app quit: hiding on close resumes, one listener");
+  // Older Electron: listenerCount ignores the listener argument → the asynchronous flag still works.
+  delete remoteStub.callbackDelay; const realCount=remoteStub.app.listenerCount;
+  remoteStub.app.listenerCount=(ev)=>(appEvents[ev]||[]).length+1;
+  ok(closeOnce()===true, "older Electron: plain close still hidden");
+  remoteStub.app._emit("before-quit");
+  ok(closeOnce()===false, "older Electron: app quit passes through via the before-quit callback");
+  remoteStub.app.listenerCount=realCount;
+  p7.onunload();
+  ok((appEvents["before-quit"]||[]).length===0 && p7.appQuitTimer===null, "onunload: before-quit listener and timer removed (zero leaks)");
+
+  // ── debug log ──
+  const KEY="background-tray-debug-log";
+  const secretApp = mkApp({ getName(){ return "SecretVault"; }, adapter:{ getBasePath(){ return "C:\\Users\\someone\\SecretVault"; } } });
+  const p8 = new PluginClass(secretApp, {id:"background-tray", version:"9.9.9"}); await p8.onload();
+  p8.hideWindow(); p8.showWindow();
+  ok(!storage.has(KEY) && !p8.debugLog.enabled && !p8.hiddenMonitor.active, "debug log is off by default: nothing stored, no timer");
+  p8.settings.trayIconPath="C:\\Users\\someone\\icon.png"; p8.settings.trayTooltip="private words";
+  p8.setDebugLog(true);
+  p8.hideWindow(); p8.hideWindow();
+  ok(p8.hiddenMonitor.active, "debug log on: the hidden window is watched");
+  p8.showWindow();
+  ok(!p8.hiddenMonitor.active, "show stops the watch");
+  p8.logError=p8.logError.bind(p8); const ce=console.error; console.error=()=>{};
+  p8.logError("one", new Error("ENOENT: no such file, open 'C:\\Users\\someone\\SecretVault\\Diary.md'"));
+  p8.logError("path", new Error("cannot read D:\\Private\\plan.md"));
+  p8.logError("url", new Error("cannot read /home/me/plan.md"));
+  p8.logError("two", new TypeError("cannot open secretvault"));
+  p8.logError("three", new Error("Object has been destroyed\n    at C:\\Users\\someone\\main.js:1"));
+  p8.logError("four", undefined);
+  console.error=ce;
+  remoteStub.clipboard={ writeText(t){ remoteStub.copied=t; } };
+  await p8.copyDebugLog(); const text=remoteStub.copied;
+  ok(/Background Tray 9\.9\.9 debug log/.test(text) && /window hidden to the tray/.test(text) && /window shown \(hidden for /.test(text), "copied log has the version, hide and show");
+  ok(text.split("window hidden to the tray").length===2, "one hide = one line, although a close reaches hideWindow twice");
+  ok(/three: Error: Object has been destroyed$/m.test(text), "harmless error text is kept, its stack is not");
+  ok(!/secretvault|someone|diary|plan\.md|icon\.png|private words|[A-Z]:\\/i.test(text+storage.get(KEY)), "★no vault name, note title, path, icon path or tooltip in the log");
+  ok(p8._data && !JSON.stringify(p8._data).includes("debug"), "the switch is not in the synced plugin settings");
+  for(let i=0;i<500;i++) p8.debugLog.add("line "+i+" "+"x".repeat(500));
+  const kept=JSON.parse(storage.get(KEY));
+  ok(kept.length===200 && /line 499/.test(kept[199]) && kept.every(l=>l.length<=240), "keeps only the newest 200 lines, each capped");
+  p8.onunload();
+  const p9 = new PluginClass(secretApp, {id:"background-tray"}); await p9.onload();
+  ok(p9.debugLog.enabled && /plugin loaded/.test(JSON.parse(storage.get(KEY)).pop()+storage.get(KEY)), "the log survives a restart and keeps recording");
+  // Background watch, with a compressed clock: 1 min tick → 20 ms, 1 s probe → 5 ms.
+  const realNow=Date.now; let skew=0; Date.now=()=>realNow()+skew;
+  let probes=0;
+  global.setTimeout=(fn,ms,...a)=>realSetTimeout(()=>{ if(ms===1000&&++probes===2) skew+=59000; fn(...a); }, ms===60000?20:ms===1000?5:ms);
+  p9.hideWindow(); skew+=600000; await wait(150); p9.showWindow();
+  global.setTimeout=realSetTimeout; Date.now=realNow;
+  const watched=JSON.parse(storage.get(KEY)).join("\n");
+  ok(watched.split("no activity for ").length===2 && /no activity for 600/.test(watched), "a long pause while hidden is logged once");
+  ok(watched.split("timers are slowed down").length===2 && /slowest 1 s timer 59/.test(watched), "slowed-down timers are logged once and summarised on show");
+  p9.hideWindow(); p9.setDebugLog(false);
+  ok(!storage.has(KEY) && !p9.hiddenMonitor.active, "turning the log off deletes it and stops the watch");
+  p9.onunload();
+  ok(!storage.has(KEY), "nothing is written after it was turned off");
+  // Obsidian without the localStorage helpers: everything still works, the log just is not kept.
+  const oldApp=mkApp({ getName(){ return "V"; }, adapter:{} }); delete oldApp.loadLocalStorage; delete oldApp.saveLocalStorage;
+  const p10 = new PluginClass(oldApp, {id:"background-tray"}); await p10.onload(); p10.setDebugLog(true); p10.hideWindow(); p10.showWindow(); p10.onunload();
+  ok(p10.debugLog.enabled, "older Obsidian without saveLocalStorage: no crash, log kept in memory");
   console.log(fail===0 ? "\nALL PASS" : `\n${fail} FAIL`);
   process.exit(fail===0?0:1);
 })();

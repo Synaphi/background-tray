@@ -1,5 +1,13 @@
-import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
+import {
+	apiVersion,
+	App,
+	Notice,
+	Plugin,
+	PluginSettingTab,
+	Setting,
+} from "obsidian";
 import { resolve } from "node:path";
+import { DebugLog, HiddenWindowMonitor } from "./debug-log";
 
 /*
  * Background Tray — keep Obsidian running in the system tray instead of quitting.
@@ -62,6 +70,8 @@ interface ElectronApp {
 		event: "browser-window-created",
 		listener: (e: ElectronEvent, w: ElectronWindow) => void
 	): void;
+	once(event: "before-quit", listener: () => void): void;
+	listenerCount(event: string, listener?: ElectronListener): number;
 	removeListener(event: string, listener: ElectronListener): void;
 	emit(event: string): boolean;
 	quit(): void;
@@ -80,6 +90,7 @@ interface ElectronRemote {
 	getCurrentWindow(): ElectronWindow;
 	Tray: new (icon: NativeImageLike) => ElectronTray;
 	Menu: { buildFromTemplate(template: MenuItemTemplate[]): unknown };
+	clipboard?: { writeText(text: string): void };
 	nativeImage: {
 		createFromPath(path: string): NativeImageLike;
 		createFromDataURL(dataUrl: string): NativeImageLike;
@@ -101,6 +112,10 @@ const DEFAULT_SETTINGS: BackgroundTraySettings = {
 	trayIconPath: "",
 	trayTooltip: "{{vault}} — Obsidian",
 };
+
+// How long an app-wide quit may take (Obsidian can hold it to finish saving) before we conclude
+// that something cancelled it and go back to hiding on close.
+const APP_QUIT_GRACE_MS = 10_000;
 
 // Reach the Electron main-process module from the renderer. The path differs between builds,
 // so fall back; going through window.require avoids the static-import lint rules.
@@ -142,6 +157,12 @@ export default class BackgroundTrayPlugin extends Plugin {
 		| null = null;
 	private lastRelaunchAt = 0;
 	private reallyQuitting = false;
+	// Set while the whole app is quitting (Cmd+Q, log out, shut down, an update restart).
+	private appQuitting = false;
+	private appQuitHandler: (() => void) | null = null;
+	private appQuitTimer: ReturnType<typeof setTimeout> | null = null;
+	debugLog!: DebugLog;
+	private hiddenMonitor!: HiddenWindowMonitor;
 	// Vault pickers we hid on relaunch (never closed, see registerSingleInstance). They must go
 	// away before the main window does, or Obsidian never reaches window-all-closed (issue #3).
 	private hiddenPickers: ElectronWindow[] = [];
@@ -156,9 +177,19 @@ export default class BackgroundTrayPlugin extends Plugin {
 
 	async onload() {
 		await this.loadSettings();
+		this.debugLog = new DebugLog(
+			{
+				load: (key) => this.app.loadLocalStorage(key),
+				save: (key, value) => this.app.saveLocalStorage(key, value),
+			},
+			() => [this.resolveVaultName()]
+		);
+		this.hiddenMonitor = new HiddenWindowMonitor(this.debugLog);
+		this.debugLog.add(`plugin loaded (${this.describeSettings()})`);
 
 		this.remote = getRemote();
 		if (!this.remote) {
+			this.debugLog.add("Electron is not reachable: tray features are off");
 			new Notice(
 				"Background Tray: cannot reach Electron — the tray is unavailable in this build."
 			);
@@ -170,14 +201,17 @@ export default class BackgroundTrayPlugin extends Plugin {
 		try {
 			this.win = this.remote.getCurrentWindow();
 		} catch (e) {
-			console.error("Background Tray: getCurrentWindow failed", e);
+			this.logError("getCurrentWindow failed", e);
 			this.win = null;
 		}
 
-		// ★ Closing is intercepted at two layers:
-		//   (1) beforeunload (a renderer event) — the primary veto, reliable on Electron 39.
-		//   (2) window.on("close") (remote) — a fallback. On Electron 39 with @electron/remote
-		//       preventDefault is ignored (measured; 01. Spec §3.1/§3.3), so beforeunload does the work.
+		// ★ Closing is intercepted at two layers, and both are needed:
+		//   (1) beforeunload (a renderer event) — the actual veto, reliable on Electron 39.
+		//   (2) window.on("close") (remote) — its preventDefault arrives too late to stop the close
+		//       itself (measured; 01. Spec §3.1/§3.3), but Obsidian destroys the window 3 s after a
+		//       close event that nobody prevented. Without (2) the hidden window dies after 3 s.
+		// Neither may stand in the way of the app itself quitting, so watch for that first (issue #7).
+		this.registerAppQuitWatch();
 		this.registerBeforeUnload();
 		this.registerCloseInterception();
 		// Restore the existing window when relaunched while hidden (and suppress the vault picker).
@@ -213,6 +247,9 @@ export default class BackgroundTrayPlugin extends Plugin {
 	onunload() {
 		if (this.closeRecoveryTimer) clearTimeout(this.closeRecoveryTimer);
 		// Cleanup checklist from 01. Spec §3.4 — turning the plugin off restores everything.
+		this.hiddenMonitor.stop();
+		this.debugLog.add("plugin unloaded");
+		this.removeAppQuitWatch();
 		this.removeBeforeUnload();
 		this.removeCloseInterception();
 		this.removeSingleInstance();
@@ -236,20 +273,87 @@ export default class BackgroundTrayPlugin extends Plugin {
 		this.remote = null;
 	}
 
+	// ── App-wide quit (issue #7) ──────────────────────────
+	// Cmd+Q, log out, shut down and app.quit() emit before-quit and then close every window. Vetoing
+	// those closes cancels the quit — on macOS that even blocks the log out or shut down.
+	//
+	// A remote listener only runs in this renderer after an asynchronous message, which can lose the
+	// race against the beforeunload it is supposed to announce (measured: 1 in 100). But once()
+	// removes the listener inside the main process the moment before-quit fires, so asking whether
+	// it is still registered gives a synchronous, race-free answer.
+	private registerAppQuitWatch() {
+		const app = this.remote?.app;
+		if (!app || typeof app.once !== "function") return;
+		this.removeAppQuitWatch(); // guard against duplicate registration
+		const handler = () => {
+			this.appQuitting = true;
+			this.debugLog.add("Obsidian is quitting");
+			if (this.appQuitTimer) clearTimeout(this.appQuitTimer);
+			// Still here after a while = something cancelled the quit. Resume hiding on close.
+			this.appQuitTimer = setTimeout(() => {
+				this.debugLog.add("the quit was cancelled: hiding on close again");
+				this.registerAppQuitWatch();
+			}, APP_QUIT_GRACE_MS);
+		};
+		try {
+			app.once("before-quit", handler);
+			this.appQuitHandler = handler;
+		} catch (e) {
+			this.logError("failed to watch for the app quitting", e);
+		}
+	}
+
+	private removeAppQuitWatch() {
+		if (this.appQuitTimer) clearTimeout(this.appQuitTimer);
+		this.appQuitTimer = null;
+		this.appQuitting = false;
+		if (this.appQuitHandler) {
+			try {
+				this.remote?.app.removeListener("before-quit", this.appQuitHandler);
+			} catch {
+				/* already removed */
+			}
+		}
+		this.appQuitHandler = null;
+	}
+
+	private isAppQuitting(): boolean {
+		if (this.appQuitting) return true;
+		if (!this.appQuitHandler) return false;
+		try {
+			// Electron builds older than Node 18.16 ignore the second argument and count every
+			// listener. That is never 0 (Obsidian has its own), so they rely on the flag above.
+			return (
+				this.remote?.app.listenerCount("before-quit", this.appQuitHandler) === 0
+			);
+		} catch (e) {
+			this.debugLog.error("could not check whether the app is quitting", e);
+			return false;
+		}
+	}
+
+	private shouldHideOnClose(): boolean {
+		return (
+			this.settings.runInBackground &&
+			!this.reallyQuitting &&
+			!this.isAppQuitting()
+		);
+	}
+
 	// ── Close interception ① beforeunload (primary path) ─────────────────
 	// A renderer-native event, so the close can be cancelled synchronously with no remote round trip.
 	private registerBeforeUnload() {
 		if (typeof window === "undefined") return;
 		this.removeBeforeUnload(); // guard against duplicate registration
 		this.beforeUnloadHandler = (e: BeforeUnloadEvent) => {
-			if (this.settings.runInBackground && !this.reallyQuitting) {
+			if (this.shouldHideOnClose()) {
 				e.preventDefault();
 				// Electron: cancel the close (returnValue is a deprecated type → cast around it)
 				(e as { returnValue: boolean }).returnValue = false;
 				// ★ Stop Obsidian's own quit hook (window.onbeforeunload) from running: it treats
 				// any close of the main window as a quit, fires workspace "quit" and CLOSES every
 				// pop-out and the Settings window — which is why they never came back after a hide.
-				// We are hiding, not quitting; that hook still runs on a real quit (reallyQuitting).
+				// We are hiding, not quitting; that hook still runs on a real quit.
 				e.stopImmediatePropagation();
 				this.hideWindow(); // hide to the tray
 			}
@@ -415,14 +519,14 @@ export default class BackgroundTrayPlugin extends Plugin {
 		}
 	}
 
-	// ── Close interception ② window.on("close") (fallback) ───────────────
+	// ── Close interception ② window.on("close") ─────────────────────────
 	private registerCloseInterception() {
 		const win = this.win;
 		if (!win) return;
 		this.removeCloseInterception(); // guard against duplicate registration
 		this.closeHandler = (e: ElectronEvent) => {
-			if (this.settings.runInBackground && !this.reallyQuitting) {
-				e.preventDefault();
+			if (this.shouldHideOnClose()) {
+				e.preventDefault(); // too late for the close, but it calls off Obsidian's 3 s destroy
 				this.hideWindow();
 				return;
 			}
@@ -433,7 +537,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		try {
 			win.on("close", this.closeHandler);
 		} catch (e) {
-			console.error("Background Tray: failed to register the close listener", e);
+			this.logError("failed to register the close listener", e);
 			this.closeHandler = null;
 		}
 	}
@@ -471,6 +575,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		this.secondInstanceHandler = () => {
 			if (!this.settings.focusOnRelaunch) return;
 			this.lastRelaunchAt = Date.now();
+			this.debugLog.add("Obsidian was started again: showing this window");
 			this.showWindow();
 		};
 		this.windowCreatedHandler = (
@@ -528,6 +633,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 					/* event unsupported */
 				}
 				this.hiddenPickers.push(w);
+				this.debugLog.add("vault picker hidden");
 				window.setTimeout(hidePicker, 0);
 				window.setTimeout(() => {
 					try {
@@ -535,8 +641,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 						if (!this.remote || !win || win.isDestroyed()) return;
 						hidePicker();
 						this.showWindow();
-					} catch {
-						/* ignore restore failure */
+					} catch (e) {
+						this.debugLog.error("restore after relaunch failed", e);
 					}
 				}, 150);
 			}
@@ -546,7 +652,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 			app.prependListener("second-instance", this.secondInstanceHandler);
 			app.on("browser-window-created", this.windowCreatedHandler);
 		} catch (e) {
-			console.error("Background Tray: failed to register single-instance handling", e);
+			this.logError("failed to register single-instance handling", e);
 		}
 	}
 
@@ -582,8 +688,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 		for (const w of this.hiddenPickers) {
 			try {
 				if (!w.isDestroyed()) w.destroy();
-			} catch {
-				/* already gone */
+			} catch (e) {
+				this.debugLog.error("destroying a hidden vault picker failed", e);
 			}
 		}
 		this.hiddenPickers = [];
@@ -604,8 +710,9 @@ export default class BackgroundTrayPlugin extends Plugin {
 			this.tray = tray;
 			this.applyTrayLabels(tray, Menu);
 			tray.on("click", () => this.toggleWindow());
+			this.debugLog.add("tray icon created");
 		} catch (e) {
-			console.error("Background Tray: failed to create the tray icon", e);
+			this.logError("failed to create the tray icon", e);
 			new Notice("Background Tray: failed to create the tray icon.");
 			this.tray = null;
 		}
@@ -623,8 +730,9 @@ export default class BackgroundTrayPlugin extends Plugin {
 					this.settings.trayIconPath
 				);
 				if (!c.isEmpty()) return c;
-			} catch {
-				/* invalid path → next candidate */
+				this.debugLog.add("the custom tray icon could not be loaded");
+			} catch (e) {
+				this.debugLog.error("loading the custom tray icon failed", e);
 			}
 		}
 		// 2) On macOS, the executable itself has a generic "exec" file icon.
@@ -646,9 +754,10 @@ export default class BackgroundTrayPlugin extends Plugin {
 				size: "normal",
 			});
 			if (!img.isEmpty()) return img;
-		} catch {
-			/* extraction failed → fallback */
+		} catch (e) {
+			this.debugLog.error("reading Obsidian's own icon failed", e);
 		}
+		this.debugLog.add("using the built-in fallback tray icon");
 		// 4) last-resort fallback
 		return nativeImage.createFromDataURL(DEFAULT_TRAY_ICON);
 	}
@@ -658,8 +767,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 		if (this.tray) {
 			try {
 				this.tray.destroy();
-			} catch {
-				/* already destroyed */
+			} catch (e) {
+				this.debugLog.error("removing the tray icon failed", e);
 			}
 		}
 		this.tray = null;
@@ -675,7 +784,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		try {
 			tray.setToolTip(this.renderTooltip(vault));
 		} catch (e) {
-			console.error("Background Tray: failed to set the tooltip", e);
+			this.logError("failed to set the tooltip", e);
 		}
 		try {
 			tray.setContextMenu(
@@ -696,7 +805,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 				])
 			);
 		} catch (e) {
-			console.error("Background Tray: failed to set the context menu", e);
+			this.logError("failed to set the context menu", e);
 		}
 	}
 
@@ -761,7 +870,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 				this.showWindow();
 			}
 		} catch (e) {
-			console.error("Background Tray: toggleWindow failed", e);
+			this.logError("toggleWindow failed", e);
 		}
 	}
 
@@ -772,15 +881,17 @@ export default class BackgroundTrayPlugin extends Plugin {
 		try {
 			if (win.isMinimized()) win.restore();
 			win.show();
-		} catch {
-			/* ignore restore failure */
+		} catch (e) {
+			this.debugLog.error("showing the window failed", e);
 		}
 		this.restoreSecondaries();
 		try {
 			win.focus();
-		} catch {
-			/* ignore focus failure */
+		} catch (e) {
+			this.debugLog.error("focusing the window failed", e);
 		}
+		const summary = this.hiddenMonitor.stop();
+		this.debugLog.add(summary ? `window shown (${summary})` : "window shown");
 	}
 
 	// Hide = the whole vault: pop-outs and the Settings window go to the tray with the main window.
@@ -790,9 +901,13 @@ export default class BackgroundTrayPlugin extends Plugin {
 		this.hideSecondaries();
 		try {
 			win.hide();
-		} catch {
-			/* ignore hide failure */
+			// One close reaches this twice (beforeunload, then the close event): log it once.
+			if (!this.hiddenMonitor.active)
+				this.debugLog.add("window hidden to the tray");
+		} catch (e) {
+			this.debugLog.error("hiding the window failed", e);
 		}
+		this.hiddenMonitor.start();
 	}
 
 	private isLastVaultWindow(): boolean {
@@ -816,6 +931,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 	}
 
 	quitCompletely() {
+		this.debugLog.add("Quit completely");
 		this.reallyQuitting = true;
 		if (this.closeRecoveryTimer) clearTimeout(this.closeRecoveryTimer);
 		this.destroyTray();
@@ -836,11 +952,12 @@ export default class BackgroundTrayPlugin extends Plugin {
 					this.closeRecoveryTimer = null;
 					if (win.isDestroyed()) return;
 					this.reallyQuitting = false;
+					this.debugLog.add("Quit completely did not finish: tray restored");
 					if (this.settings.createTrayIcon) void this.createTray();
 				}, 5000);
 			} else this.remote?.app?.quit();
 		} catch (e) {
-			console.error("Background Tray: quit failed", e);
+			this.logError("quit failed", e);
 			try {
 				this.remote?.app?.quit();
 			} catch {
@@ -850,6 +967,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 	}
 
 	relaunch() {
+		this.debugLog.add("Relaunch Obsidian");
 		try {
 			this.reallyQuitting = true;
 			const app = this.remote?.app;
@@ -862,13 +980,58 @@ export default class BackgroundTrayPlugin extends Plugin {
 			this.destroyHiddenPickers();
 			try {
 				app?.emit("before-quit");
-			} catch {
-				/* not reachable → single-vault relaunch still works */
+			} catch (e) {
+				// single-vault relaunch still works
+				this.debugLog.error("announcing the relaunch failed", e);
 			}
 			app?.relaunch();
 			app?.exit(0);
 		} catch (e) {
-			console.error("Background Tray: relaunch failed", e);
+			this.logError("relaunch failed", e);
+		}
+	}
+
+	// ── Debug log ───────────────────────────────────
+	private logError(what: string, e: unknown) {
+		console.error(`Background Tray: ${what}`, e);
+		this.debugLog.error(what, e);
+	}
+
+	// Never the icon path or the tooltip text: both can contain private names.
+	private describeSettings(): string {
+		const s = this.settings;
+		const onOff = (v: boolean) => (v ? "on" : "off");
+		return [
+			`run in background ${onOff(s.runInBackground)}`,
+			`tray icon ${onOff(s.createTrayIcon)}`,
+			`focus on relaunch ${onOff(s.focusOnRelaunch)}`,
+			`custom icon ${onOff(!!s.trayIconPath)}`,
+		].join(", ");
+	}
+
+	setDebugLog(on: boolean) {
+		if (!on) this.hiddenMonitor.stop();
+		this.debugLog.setEnabled(on);
+		this.debugLog.add(`debug log turned on (${this.describeSettings()})`);
+	}
+
+	async copyDebugLog() {
+		const proc = process as unknown as { getSystemVersion?: () => string };
+		const text = this.debugLog.text([
+			`Background Tray ${this.manifest.version} debug log`,
+			`Obsidian ${apiVersion}, Electron ${process.versions.electron}, ${process.platform} ${process.arch} ${proc.getSystemVersion?.() ?? ""}`.trim(),
+			`Settings: ${this.describeSettings()}`,
+			`Times are UTC. Copied at ${new Date().toISOString()}`,
+		]);
+		try {
+			// The Settings window can be a separate window, where the main window's
+			// navigator.clipboard refuses to write because it is not focused.
+			if (this.remote?.clipboard) this.remote.clipboard.writeText(text);
+			else await navigator.clipboard.writeText(text);
+			new Notice("Background Tray: debug log copied.");
+		} catch (e) {
+			this.logError("copying the debug log failed", e);
+			new Notice("Background Tray: could not copy the debug log.");
 		}
 	}
 
@@ -984,5 +1147,21 @@ class BackgroundTraySettingTab extends PluginSettingTab {
 						this.plugin.refreshTrayLabels();
 					})
 			);
+
+		const debug = new Setting(containerEl)
+			.setName("Debug log")
+			.setDesc(
+				"For bug reports: keeps the last 200 events (hide, show, quit, errors) on this device only. No vault name, note titles or file paths, and nothing is sent anywhere. Turning it off deletes the log."
+			);
+		if (this.plugin.debugLog.enabled)
+			debug.addButton((b) =>
+				b.setButtonText("Copy log").onClick(() => this.plugin.copyDebugLog())
+			);
+		debug.addToggle((t) =>
+			t.setValue(this.plugin.debugLog.enabled).onChange((v) => {
+				this.plugin.setDebugLog(v);
+				this.display(); // show or remove the Copy log button
+			})
+		);
 	}
 }

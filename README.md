@@ -24,6 +24,7 @@ A robust, modern reimplementation of the (now unmaintained) `obsidian-tray`, bui
 - **Quit completely / Relaunch** — from the tray icon's right-click menu.
 - **Tells your vaults apart** — with several vaults open you get one tray icon each; the tooltip and the right-click menu header both show that icon's vault name.
 - **Custom tray icon & tooltip** — `{{vault}}` is replaced with the vault name.
+- **Debug log** — off by default, for bug reports only (see [Reporting a problem](#reporting-a-problem)).
 - Turning the plugin off restores all default behaviour completely (no leftover listeners).
 
 ## Install
@@ -38,7 +39,20 @@ Settings → Community plugins.
 
 ## Usage
 
-Close the window and Obsidian keeps running in the tray — and so does your sync. Click the tray icon to bring it back. To actually quit, right-click the tray icon and choose **Quit completely**.
+Close the window and Obsidian keeps running in the tray — and so does your sync. Click the tray icon to bring it back. To actually quit, right-click the tray icon and choose **Quit completely**. Quitting the app itself (Cmd+Q on macOS, logging out, shutting down) really quits too.
+
+## Reporting a problem
+
+1. Turn on **Settings → Background Tray → Debug log**.
+2. Make the problem happen again.
+3. Press **Copy log** and paste it into a [GitHub issue](https://github.com/Synaphi/background-tray/issues).
+
+The log keeps the last 200 events (hide, show, quit, relaunch, errors, and whether the hidden window was slowed down or paused). It stays on that device and is not synced. It contains no vault name, note titles or file paths, and nothing is sent anywhere. Turning it off deletes it.
+
+## Unreleased
+
+- **Fix (#7): Cmd+Q, Log Out, Restart and Shut Down on macOS are no longer blocked.** Any quit of the app itself was treated like closing the window and cancelled. The same fix applies to Windows and Linux whenever Obsidian quits itself.
+- **New: Debug log** for bug reports. Off by default.
 
 ## What's new in 1.09.14
 
