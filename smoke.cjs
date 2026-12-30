@@ -38,10 +38,17 @@ const nativeImage = { createFromPath(){ return {isEmpty(){return true;}}; }, cre
 const emptyFileIcon = {isEmpty(){return true;}};
 let fileIconFactory = () => emptyFileIcon;
 let otherVaultPresent = true;
+// Shared Electron main-process commandLine stub across simulated vault windows.
+const cmdLineSwitches = new Set();
+const sharedCommandLine = {
+  hasSwitch(name){ return cmdLineSwitches.has(name); },
+  appendSwitch(name){ cmdLineSwitches.add(name); },
+};
 // Registry of app (main-process) events — used to exercise the single-instance relaunch path.
 const appEvents = {};
 const remoteStub = { getCurrentWindow(){ return fakeWin; }, Tray, Menu, nativeImage,
   BrowserWindow:{getAllWindows(){return otherVaultPresent ? [fakeWin,{id:99,isDestroyed(){return false;}}] : [fakeWin];}}, app:{
+  commandLine: sharedCommandLine,
   quit(){log.quit++; log.appQuit++; this._emit("before-quit");}, relaunch(){ log.closeSeq.push("app.relaunch"); }, exit(){ log.closeSeq.push("app.exit"); }, dock:{show(){}},
   emit(ev){ log.closeSeq.push("emit:"+ev); return true; },
   async getFileIcon(path){ log.iconPaths.push(path); return fileIconFactory(path); },
@@ -297,8 +304,7 @@ const p = new PluginClass(app, { id:"background-tray" });
 
   // ── start-hidden launch flag (--hidden) ──
   const resetStartHiddenConsumed = () => {
-    delete remoteStub.app.__backgroundTrayStartHiddenConsumed;
-    if (remoteStub.process) delete remoteStub.process.__backgroundTrayStartHiddenConsumed;
+    cmdLineSwitches.clear();
     delete globalThis.__backgroundTrayStartHiddenConsumed;
   };
   const origRemoteProcess = remoteStub.process;
@@ -321,33 +327,71 @@ const p = new PluginClass(app, { id:"background-tray" });
   ok(log.skipTaskbar === true && log.focusable === false, "start-hidden: skips taskbar and makes window unfocusable while guarded");
   ok(fakeWin.show === origWinShow && fakeWin.showInactive === origWinShowInactive, "start-hidden: does not monkey-patch win.show / win.showInactive on the remote proxy");
   ok((log.listeners["show"] || []).length === 1 && (log.listeners["ready-to-show"] || []).length === 1, "start-hidden: registers show and ready-to-show listeners");
+  ok(!cmdLineSwitches.has("background-tray-start-hidden-done"), "start-hidden: does not mark consumed until the guard is released");
   const hiddenBeforeShowEv = log.hidden;
   (log.listeners["ready-to-show"] || []).slice().forEach(fn => fn());
   (log.listeners["show"] || []).slice().forEach(fn => fn());
   ok(log.hidden === hiddenBeforeShowEv + 2, "start-hidden: re-hides the window when ready-to-show / show fires");
 
-  // Re-enabling the plugin while --hidden is still in argv must NOT hide again.
+  // Two vaults restored together at startup must BOTH hide (isolated remote/app/process, shared commandLine only).
+  const savedApp = remoteStub.app;
+  const savedGetCurrentWindow = remoteStub.getCurrentWindow;
+  const restoredWin = {
+    id: 202, _visible: true, _min: false, hidden: 0, skipTaskbar: false, focusable: true,
+    on(){}, removeListener(){},
+    hide(){ this._visible = false; this.hidden++; }, show(){ this._visible = true; },
+    showInactive(){ this._visible = true; }, focus(){}, restore(){ this._min = false; },
+    isVisible(){ return this._visible; }, isMinimized(){ return this._min; }, isDestroyed(){ return false; },
+    setSkipTaskbar(v){ this.skipTaskbar = v; }, isFocusable(){ return this.focusable; }, setFocusable(v){ this.focusable = v; },
+  };
+  remoteStub.app = { ...savedApp, commandLine: sharedCommandLine };
+  remoteStub.process = { argv: ["obsidian", "--hidden"] };
+  remoteStub.getCurrentWindow = () => restoredWin;
+  delete globalThis.__backgroundTrayStartHiddenConsumed;
+  const pRestored = new PluginClass(mkApp({ getName(){ return "RestoredVault"; }, adapter:{} }), { id: "background-tray" });
+  await pRestored.onload();
+  ok(restoredWin.hidden >= 1 && restoredWin._visible === false, "start-hidden: a second vault restored at startup also hides");
+
+  // Restore first vault stubs, then show the first window (releases guard & sets shared commandLine switch).
+  remoteStub.app = savedApp;
+  remoteStub.getCurrentWindow = savedGetCurrentWindow;
   pHidden.showWindow();
   ok(fakeWin._visible === true && log.skipTaskbar === false && log.focusable === true, "start-hidden: showWindow releases guard and restores taskbar/focusable");
   ok((log.listeners["show"] || []).length === 0 && (log.listeners["ready-to-show"] || []).length === 0, "start-hidden: showWindow removes show and ready-to-show listeners");
   ok(pHidden.startHiddenTimer === null, "start-hidden: showWindow clears the grace timer");
+  ok(cmdLineSwitches.has("background-tray-start-hidden-done"), "start-hidden: releaseStartHiddenGuard sets the shared commandLine switch");
   const skipBeforeNoop = origSkipCalls();
   pHidden.releaseStartHiddenGuard();
   ok(origSkipCalls() === skipBeforeNoop, "start-hidden: releaseStartHiddenGuard is a no-op when no guard is active");
+  pRestored.onunload();
   pHidden.onunload();
 
+  // Re-enabling the plugin while --hidden is still in argv must NOT hide again.
   const hiddenBeforeReenable = log.hidden;
   const pReenable = new PluginClass(app, { id: "background-tray" });
   await pReenable.onload();
   ok(log.hidden === hiddenBeforeReenable && fakeWin._visible === true, "start-hidden: re-enabling the plugin does not hide again (flag consumed once)");
   pReenable.onunload();
 
-  // Opening a second vault while --hidden is still in argv must NOT hide the second vault window.
-  const hiddenBeforeSecondVault = log.hidden;
+  // Opening a second vault AFTER the first window was shown must stay visible (fresh remote/app/process/globalThis, shared commandLine only).
+  const laterWin = {
+    id: 203, _visible: true, _min: false, hidden: 0, skipTaskbar: false, focusable: true,
+    on(){}, removeListener(){},
+    hide(){ this._visible = false; this.hidden++; }, show(){ this._visible = true; },
+    showInactive(){ this._visible = true; }, focus(){}, restore(){ this._min = false; },
+    isVisible(){ return this._visible; }, isMinimized(){ return this._min; }, isDestroyed(){ return false; },
+    setSkipTaskbar(v){ this.skipTaskbar = v; }, isFocusable(){ return this.focusable; }, setFocusable(v){ this.focusable = v; },
+  };
+  remoteStub.app = { ...savedApp, commandLine: sharedCommandLine };
+  remoteStub.process = { argv: ["obsidian", "--hidden"] };
+  remoteStub.getCurrentWindow = () => laterWin;
+  delete globalThis.__backgroundTrayStartHiddenConsumed;
   const pSecondVault = new PluginClass(mkApp({ getName(){ return "SecondVault"; }, adapter:{} }), { id: "background-tray" });
   await pSecondVault.onload();
-  ok(log.hidden === hiddenBeforeSecondVault && fakeWin._visible === true, "start-hidden: opening another vault does not hide again");
+  ok(laterWin.hidden === 0 && laterWin._visible === true, "start-hidden: a vault opened after the first window was shown stays visible");
   pSecondVault.onunload();
+  remoteStub.app = savedApp;
+  remoteStub.getCurrentWindow = savedGetCurrentWindow;
 
   // Fallback to window.require("node:process").argv when remote.process is unavailable.
   resetStartHiddenConsumed();

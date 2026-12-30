@@ -73,6 +73,10 @@ interface ElectronApp {
 		path: string,
 		options: { size: string }
 	): Promise<NativeImageLike>;
+	commandLine?: {
+		hasSwitch(name: string): boolean;
+		appendSwitch(name: string, value?: string): void;
+	};
 	dock?: { show?: () => void };
 }
 
@@ -783,40 +787,45 @@ export default class BackgroundTrayPlugin extends Plugin {
 
 	// ── Window actions ───────────────────────────────
 	// ── Start hidden ─────────────────────────────────
+	private static readonly START_HIDDEN_DONE_SWITCH =
+		"background-tray-start-hidden-done";
 	private static readonly START_HIDDEN_CONSUMED_KEY =
 		"__backgroundTrayStartHiddenConsumed";
 
 	private isStartHiddenConsumed(): boolean {
-		const key = BackgroundTrayPlugin.START_HIDDEN_CONSUMED_KEY;
-		const holders: unknown[] = [this.remote?.app, this.remote?.process, globalThis];
-		for (const holder of holders) {
-			try {
-				if (holder && (holder as Record<string, unknown>)[key] === true) {
-					return true;
-				}
-			} catch {
-				/* unreadable proxy/object → keep checking */
+		try {
+			const cmdLine = this.remote?.app?.commandLine;
+			if (cmdLine && typeof cmdLine.hasSwitch === "function") {
+				return cmdLine.hasSwitch(BackgroundTrayPlugin.START_HIDDEN_DONE_SWITCH);
 			}
+		} catch {
+			/* commandLine unreachable → fall back to globalThis */
 		}
-		return false;
+		try {
+			return (
+				(globalThis as unknown as Record<string, unknown>)[
+					BackgroundTrayPlugin.START_HIDDEN_CONSUMED_KEY
+				] === true
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	private markStartHiddenConsumed(): void {
-		const key = BackgroundTrayPlugin.START_HIDDEN_CONSUMED_KEY;
-		// Prefer a main-process object so the flag is shared across all vault windows and
-		// survives plugin disable/re-enable. Also mark globalThis as a local fallback.
-		const holder = (this.remote?.app ?? this.remote?.process) as
-			| Record<string, unknown>
-			| undefined;
-		if (holder) {
-			try {
-				holder[key] = true;
-			} catch {
-				/* frozen/readonly remote object */
+		try {
+			const cmdLine = this.remote?.app?.commandLine;
+			if (cmdLine && typeof cmdLine.appendSwitch === "function") {
+				cmdLine.appendSwitch(BackgroundTrayPlugin.START_HIDDEN_DONE_SWITCH);
+				return;
 			}
+		} catch {
+			/* commandLine unreachable → fall back to globalThis */
 		}
 		try {
-			(globalThis as unknown as Record<string, unknown>)[key] = true;
+			(globalThis as unknown as Record<string, unknown>)[
+				BackgroundTrayPlugin.START_HIDDEN_CONSUMED_KEY
+			] = true;
 		} catch {
 			/* ignore */
 		}
@@ -824,7 +833,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 
 	// Launched with the flag (e.g. --hidden from an autostart entry)? Then boot into the tray.
 	// Only applies once per Obsidian launch so re-enabling the plugin or opening another vault
-	// will not hide the window again.
+	// will not hide the window again. The consumed mark is set when the guard is released so
+	// multiple vaults restored together at startup all hide.
 	private isStartHiddenRequested(): boolean {
 		if (!this.settings.startHidden) return false;
 		if (this.isStartHiddenConsumed()) return false;
@@ -850,9 +860,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 			}
 		}
 		if (!Array.isArray(argv)) return false;
-		if (!argv.includes(flag)) return false;
-		this.markStartHiddenConsumed();
-		return true;
+		return argv.includes(flag);
 	}
 
 	// Hide the window as early as possible and keep it hidden until the user asks for it
@@ -919,6 +927,9 @@ export default class BackgroundTrayPlugin extends Plugin {
 		) {
 			return;
 		}
+		// Mark once the first guard releases so vaults restored together at startup all hide,
+		// while any vault opened afterwards stays visible.
+		this.markStartHiddenConsumed();
 		this.startHiddenPending = false;
 		if (this.startHiddenTimer) {
 			clearTimeout(this.startHiddenTimer);
@@ -1144,7 +1155,7 @@ class BackgroundTraySettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("Start hidden in the tray")
 			.setDesc(
-				"No window, no focus steal: when Obsidian is launched with the flag below, it boots straight into the tray. Start Obsidian normally (no flag) and the window opens as usual."
+				"When Obsidian is launched with the flag below, it hides in the tray once the plugin loads. The window may appear briefly. Without the flag, it opens as usual."
 			)
 			.addToggle((t) =>
 				t
