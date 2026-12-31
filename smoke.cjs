@@ -49,7 +49,9 @@ const sharedCommandLine = {
 let vaultList = {}; const ipcCalls = [];
 // Registry of app (main-process) events — used to exercise the single-instance relaunch path.
 const appEvents = {};
+const ipcEvents = {}; // ipcMain: what Obsidian's own windows ask the main process for
 const remoteStub = { getCurrentWindow(){ return fakeWin; }, Tray, Menu, nativeImage,
+  ipcMain:{ on(ch,fn){ (ipcEvents[ch]=ipcEvents[ch]||[]).push(fn); }, removeListener(ch,fn){ ipcEvents[ch]=(ipcEvents[ch]||[]).filter(f=>f!==fn); } },
   BrowserWindow:{getAllWindows(){return otherVaultPresent ? [fakeWin,{id:99,isDestroyed(){return false;}}] : [fakeWin];}}, app:{
   commandLine: sharedCommandLine,
   quit(){log.quit++; log.appQuit++; this._emit("before-quit");}, relaunch(){ log.closeSeq.push("app.relaunch"); }, exit(){ log.closeSeq.push("app.exit"); }, dock:{show(){}},
@@ -130,9 +132,9 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   remoteStub.app._emit("second-instance");
   ok(log.shown>shownBefore, "relaunch restores the existing window (show)");
   // The vault picker Obsidian opens right after (a new window, id=2) — supports show/ready-to-show.
-  const mkPicker=(id)=>({ id, _visible:true, hidden:0, closed:0, destroyed:0, skipTaskbar:false, _ev:{},
+  const mkPicker=(id)=>({ id, _visible:false, hidden:0, closed:0, destroyed:0, skipTaskbar:false, _ev:{},
     on(ev,fn){ (this._ev[ev]=this._ev[ev]||[]).push(fn); },
-    fire(ev){ (this._ev[ev]||[]).forEach(f=>f()); },
+    fire(ev){ if(ev==="show") this._visible=true; (this._ev[ev]||[]).forEach(f=>f()); },
     hide(){ this._visible=false; this.hidden++; }, close(){ this.closed++; }, destroy(){ this.destroyed++; },
     setSkipTaskbar(v){ this.skipTaskbar=v; },
     isDestroyed(){ return this.closed>0 || this.destroyed>0; }, isVisible(){ return this._visible; }, isResizable(){ return false; } });
@@ -145,15 +147,23 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   ok(picker.closed===0, "vault picker: never closed (guards the window-all-closed regression)");
   ok(picker.skipTaskbar===true, "vault picker: dropped from the taskbar");
   ok(log.quit===quitBefore, "★regression guard: the running Obsidian is never quit or closed");
-  ok(picker.destroyed===0, "vault picker: kept alive while Obsidian keeps running");
+  ok(picker.destroyed===0, "vault picker: not destroyed while Obsidian is still showing it");
+  const pickerByHand=mkPicker(7); remoteStub.app._emit("browser-window-created", {preventDefault(){}}, pickerByHand); pickerByHand.fire("show");
+  remoteStub.app._emit("second-instance"); const pickerEarly=mkPicker(10); pickerEarly._visible=true; remoteStub.app._emit("browser-window-created", {preventDefault(){}}, pickerEarly);
+  remoteStub.app._emit("second-instance"); const pickerLoading=mkPicker(8); remoteStub.app._emit("browser-window-created", {preventDefault(){}}, pickerLoading);
+  await new Promise(r=>setTimeout(r,560));
+  ok(picker.destroyed===1 && picker.closed===0 && log.quit===quitBefore, "★vault picker: destroyed once it was shown, so 'Manage vaults' can open a new one");
+  ok(pickerLoading.destroyed===0, "vault picker: one that is still loading is left alone");
+  ok(pickerByHand._visible && pickerByHand.hidden===0 && pickerByHand.destroyed===0, "★vault picker: one the user opens right after a relaunch stays");
+  ok(!pickerEarly._visible && pickerEarly.destroyed===1, "vault picker: one that was shown before we could listen is cleaned up too");
   // A resizable window (another vault opened via obsidian:// link, or a pop-out) in the same 4 s must be left alone.
-  const vaultWin=mkPicker(9); vaultWin.isResizable=()=>true;
+  remoteStub.app._emit("second-instance"); const vaultWin=mkPicker(9); vaultWin.isResizable=()=>true;
   remoteStub.app._emit("browser-window-created", {preventDefault(){}}, vaultWin);
   vaultWin.fire("show");
   ok(vaultWin.hidden===0 && vaultWin.skipTaskbar===false, "resizable window created right after relaunch (vault window / pop-out): never hidden");
   // onunload: full cleanup (zero leaks)
   p.onunload();
-  ok(picker.destroyed===1, "onunload: the hidden vault picker is destroyed (issue #3: no headless leftover)");
+  ok(pickerLoading.destroyed===1 && picker.destroyed===1, "onunload: the hidden vault picker is destroyed (issue #3: no headless leftover)");
   ok(vaultWin.destroyed===0, "onunload: the vault window is not tracked, so it is not destroyed");
   ok((appEvents["second-instance"]||[]).length===0 && (appEvents["browser-window-created"]||[]).length===0, "onunload: single-instance listeners removed (zero leaks)");
   ok((log.listeners["close"]||[]).length===0, "onunload: close listener removed (zero leaks)");
@@ -715,6 +725,36 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   const a22=layoutApp(), p22=await startHiddenNow(null, { inApp:a22 }); const trapped=popout("now"); await wait(5);
   a22.workspace.floatingSplit={ children:[{ win:{ electronWindow:trapped } }] }; const wasHidden=!trapped._visible; p22.onunload(); a22.layoutDone(); await wait(5);
   ok(wasHidden && trapped._visible, "unload before the layout is ready: no pop-out is left hidden");
+
+  // ── picking a vault that is in the tray, from Obsidian's own vault list ──
+  const nodePath=require("path"), home=nodePath.resolve("vaults","Home"), pickVault=(...args)=>(ipcEvents["vault-open"]||[]).slice().forEach(fn=>fn({},...args));
+  const homeApp=()=>mkApp({ getName(){ return "Home"; }, adapter:{ getBasePath(){ return home; } } });
+  storage.clear(); storage.set(KEY,"[]");
+  const p24=await startHiddenNow({ focusOnRelaunch:false }, { argv:["obsidian"], inApp:homeApp() });
+  ok((ipcEvents["vault-open"]||[]).length===1, "listens for vaults being opened, once");
+  const side=popout("now"); p24.hideWindow();
+  pickVault(nodePath.resolve("vaults","Other"),false); pickVault(home+"2",false); pickVault(undefined); pickVault(home,true);
+  ok(!fakeWin._visible && !side._visible, "another vault, a broken request or a new vault is picked: this one stays in the tray");
+  const focusPicked=log.focused; pickVault(home,false);
+  ok(fakeWin._visible && side._visible && log.focused>focusPicked, "★picked in Obsidian while in the tray: the window comes back with its pop-outs and the focus");
+  ok(lines().includes("this vault was picked in Obsidian: showing this window") && !/Home/.test(storage.get(KEY)), "…and the log says why, without the vault name");
+  p24.hideWindow(); fakeWin._visible=true; pickVault(home,false);
+  ok(side._visible && !p24.hiddenMonitor.active, "★was minimized when it went to the tray (Obsidian restores the main window itself): its pop-outs come back too");
+  p24.hideWindow(); pickVault(home+nodePath.sep,false);
+  ok(fakeWin._visible, "a trailing separator does not matter");
+  p24.hideWindow(); p24.onunload(); pickVault(home,false);
+  ok(ipcEvents["vault-open"].length===0 && !fakeWin._visible, "onunload: no longer listening"); storage.clear();
+  const p25=await startHiddenNow(null, { inApp:homeApp() }); pickVault(home,false); (log.listeners["show"]||[]).slice().forEach(fn=>fn());
+  ok(fakeWin._visible && !p25.startHiddenPending && log.focusable===true, "★picked within 10 s of a hidden start: it comes up and stays"); p25.onunload();
+  const plainHide=fakeWin.hide, listening=[]; fakeWin.hide=function(){ listening.push((ipcEvents["vault-open"]||[]).length); return plainHide.call(this); };
+  storage.set(KEY,"[]"); resetStartHiddenConsumed(); const p28=await startHiddenNow(null, { inApp:homeApp() }); fakeWin.hide=plainHide;
+  ok(listening[0]===1, "a hidden start listens before it hides the window: no pick is lost in between");
+  fakeWin._visible=true; pickVault(home,false); (log.listeners["show"]||[]).slice().forEach(fn=>fn());
+  ok(fakeWin._visible && !p28.startHiddenPending, "★picked while Electron is just showing the window that start hidden wants to hide: it stays"); p28.onunload();
+  const ipcMain=remoteStub.ipcMain; delete remoteStub.ipcMain;
+  const p26=await startHiddenNow(null, { argv:["obsidian"], inApp:homeApp() }); const tray26=p26.tray; p26.onunload(); remoteStub.ipcMain=ipcMain;
+  const p27=await startHiddenNow(null, { argv:["obsidian"], inApp:mkApp({ getName(){ return "x"; }, adapter:{} }) });
+  ok(tray26!==null && !ipcEvents["vault-open"].length && p27.tray!==null, "no ipcMain or no vault path: everything else still works"); p27.onunload();
 
   remoteStub.process = origRemoteProcess;
   resetStartHiddenConsumed();

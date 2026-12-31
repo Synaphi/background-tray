@@ -90,9 +90,16 @@ interface ElectronApp {
 	dock?: { show?: () => void };
 }
 
+// Obsidian's own request to open a vault: (event, folder, create a new vault there).
+type VaultOpenListener = (event: unknown, path: unknown, create?: unknown) => void;
+
 interface ElectronRemote {
 	app: ElectronApp;
 	BrowserWindow?: { getAllWindows(): ElectronWindow[] };
+	ipcMain?: {
+		on(channel: "vault-open", listener: VaultOpenListener): void;
+		removeListener(channel: "vault-open", listener: VaultOpenListener): void;
+	};
 	getCurrentWindow(): ElectronWindow;
 	// The main-process object — used to read the launch arguments (start-hidden flag).
 	process?: { argv: string[]; uptime?(): number };
@@ -173,6 +180,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 	private windowCreatedHandler:
 		| ((event: ElectronEvent, w: ElectronWindow) => void)
 		| null = null;
+	private vaultOpenHandler: VaultOpenListener | null = null;
 	private lastRelaunchAt = 0;
 	private reallyQuitting = false;
 	// Set while the whole app is quitting (Cmd+Q, log out, shut down, an update restart).
@@ -235,6 +243,10 @@ export default class BackgroundTrayPlugin extends Plugin {
 			this.logError("getCurrentWindow failed", e);
 			this.win = null;
 		}
+
+		// Show the window when the user picks this vault in Obsidian's vault list while it is hidden.
+		// Listening before the window is hidden below, so that no pick can fall in between.
+		this.registerVaultOpen();
 
 		// ★ Start hidden: hide as soon as we have the window, before the next await. Obsidian has
 		// already shown it by now (about 0.3 s, measured), so this keeps the flash short.
@@ -300,6 +312,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		this.removeBeforeUnload();
 		this.removeCloseInterception();
 		this.removeSingleInstance();
+		this.removeVaultOpen();
 		this.unpatchWindowOpen();
 		this.destroyHiddenPickers();
 		// Never leave a pop-out invisible with no way to get it back.
@@ -691,10 +704,14 @@ export default class BackgroundTrayPlugin extends Plugin {
 					/* unknown → treat as a vault window */
 				}
 				if (resizable) return;
+				this.lastRelaunchAt = 0; // one picker per start: the next one is opened by the user
 				// ★ Avoids both the flicker and the quit regression:
 				//   - Hide the picker every time it tries to appear (ready-to-show/show) so it never paints.
 				//   - Never close it. On Obsidian 1.12 / Electron 39, closing the picker can trigger the
 				//     window-all-closed quit path even when a hidden main window exists.
+				//   - Destroy it once Obsidian has shown it, which happens once, when its page has loaded.
+				//     As long as it exists, "Manage vaults" only focuses it and no picker would appear.
+				//     Not sooner: Obsidian would call show() on a destroyed window.
 				//   - Drop it from the taskbar instead and bring only the existing window forward.
 				const hidePicker = () => {
 					try {
@@ -713,13 +730,22 @@ export default class BackgroundTrayPlugin extends Plugin {
 				} catch {
 					/* event unsupported */
 				}
+				const pickerShown = () => {
+					hidePicker();
+					window.setTimeout(() => this.destroyHiddenPickers([w]), 500);
+				};
 				try {
-					w.on("show", hidePicker);
+					w.on("show", pickerShown);
 				} catch {
 					/* event unsupported */
 				}
 				this.hiddenPickers.push(w);
 				this.debugLog.add("vault picker hidden");
+				try {
+					if (w.isVisible()) pickerShown(); // shown before we could listen (this vault was busy)
+				} catch {
+					/* window gone */
+				}
 				window.setTimeout(hidePicker, 0);
 				window.setTimeout(() => {
 					try {
@@ -773,17 +799,55 @@ export default class BackgroundTrayPlugin extends Plugin {
 		this.windowCreatedHandler = null;
 	}
 
+	// ── Picking a hidden vault in Obsidian ────────────────────
+	// "Change vault", the vault menu and the vault picker all send "vault-open" to the main process.
+	// For a vault that is already open Obsidian then only calls focus() on its window, which does
+	// nothing while the window is hidden. "Change vault" also closes the current window, so without
+	// this both vaults would end up in the tray.
+	private registerVaultOpen() {
+		this.removeVaultOpen(); // guard against duplicate registration
+		const own = this.vaultFolder();
+		if (!own) return;
+		const handler: VaultOpenListener = (_event, path, create) => {
+			// Every vault window hears every request.
+			if (create || typeof path !== "string" || resolve(path) !== resolve(own)) return;
+			// Even if the window is visible: Obsidian has just restored it if it was minimized when it
+			// went to the tray (its pop-outs are still hidden), or start hidden is about to hide it again.
+			this.debugLog.add("this vault was picked in Obsidian: showing this window");
+			this.showWindow();
+		};
+		try {
+			const ipcMain = this.remote?.ipcMain;
+			if (!ipcMain) return;
+			ipcMain.on("vault-open", handler);
+			this.vaultOpenHandler = handler;
+		} catch (e) {
+			this.logError("failed to watch for this vault being picked", e);
+		}
+	}
+
+	private removeVaultOpen() {
+		if (this.vaultOpenHandler) {
+			try {
+				this.remote?.ipcMain?.removeListener("vault-open", this.vaultOpenHandler);
+			} catch {
+				/* already removed */
+			}
+		}
+		this.vaultOpenHandler = null;
+	}
+
 	// Destroy (not close) the pickers we kept hidden. destroy() skips the close/beforeunload
 	// round trip; Obsidian's own picker "closed" handler only clears its reference.
-	destroyHiddenPickers() {
-		for (const w of this.hiddenPickers) {
+	destroyHiddenPickers(pickers = this.hiddenPickers) {
+		for (const w of pickers) {
 			try {
 				if (!w.isDestroyed()) w.destroy();
 			} catch (e) {
 				this.debugLog.error("destroying a hidden vault picker failed", e);
 			}
 		}
-		this.hiddenPickers = [];
+		this.hiddenPickers = this.hiddenPickers.filter((w) => !pickers.includes(w));
 	}
 
 	// ── Tray ──────────────────────────────────────
@@ -900,6 +964,19 @@ export default class BackgroundTrayPlugin extends Plugin {
 		}
 	}
 
+	// Full path of the vault folder, "" if it is not available.
+	private vaultFolder(): string {
+		try {
+			const adapter = this.app.vault.adapter as unknown as {
+				getBasePath?: () => string;
+				basePath?: string;
+			};
+			return adapter?.getBasePath?.() ?? adapter?.basePath ?? "";
+		} catch {
+			return "";
+		}
+	}
+
 	// Resolve the vault name through several routes: app.vault.getName() returns an empty string
 	// in some environments, which is why every tray tooltip looked identical up to 1.0.7.
 	resolveVaultName(): string {
@@ -910,25 +987,14 @@ export default class BackgroundTrayPlugin extends Plugin {
 			/* API unreachable → next candidate */
 		}
 		// last segment of the vault folder path
-		try {
-			const adapter = this.app.vault.adapter as unknown as {
-				getBasePath?: () => string;
-				basePath?: string;
-			};
-			const base = adapter?.getBasePath?.() ?? adapter?.basePath;
-			if (base) {
-				// Normalise separators to "/" — the last segment is the vault folder name.
-				const seg = base
-					.split("\\")
-					.join("/")
-					.split("/")
-					.filter((part) => part.trim())
-					.pop();
-				if (seg && seg.trim()) return seg.trim();
-			}
-		} catch {
-			/* adapter unreachable → next candidate */
-		}
+		// Normalise separators to "/" — the last segment is the vault folder name.
+		const seg = this.vaultFolder()
+			.split("\\")
+			.join("/")
+			.split("/")
+			.filter((part) => part.trim())
+			.pop();
+		if (seg && seg.trim()) return seg.trim();
 		// Window title "<note> - <vault> - Obsidian v1.x" → second-to-last segment
 		try {
 			const parts = document.title.split(" - ");

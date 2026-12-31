@@ -67,6 +67,8 @@ The log keeps the last 200 events (hide, show, quit, relaunch, errors, and wheth
 ## Unreleased
 
 - **Fix (#7): Cmd+Q, Log Out, Restart and Shut Down on macOS are no longer blocked.** Any quit of the app itself was treated like closing the window and cancelled. The same fix applies to Windows and Linux whenever Obsidian quits itself.
+- **Fix: a vault in the tray now opens when you pick it in Obsidian** (*Change vault*, the vault menu or the vault picker). Before, nothing appeared, and *Change vault* sent the current vault to the tray as well.
+- **Fix: *Manage vaults* opens the vault picker again** after Obsidian was started a second time while it was running. Before, the picker stayed hidden until Obsidian was restarted.
 - **New: start hidden in the tray.** Start Obsidian with `--hidden` and it goes straight to the tray (see [Starting in the tray](#starting-in-the-tray)). Thanks to [@LIPiston](https://github.com/LIPiston) ([#6](https://github.com/Synaphi/background-tray/pull/6)).
 - **New: Debug log** for bug reports. Off by default.
 
