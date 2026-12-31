@@ -53,7 +53,7 @@ Add `--hidden` to the command that starts Obsidian, for example in a shortcut in
 - Every vault that Obsidian restores at launch and that has this plugin turned on goes to the tray, together with its pop-out windows. Click a tray icon to open its vault.
 - The window may appear for a moment, because Obsidian shows it before plugins load.
 - Without the flag Obsidian opens as usual, and a vault you open yourself later stays visible.
-- Relaunching Obsidian keeps the flag, so it starts in the tray again.
+- **Relaunch** in the tray menu brings the window back on screen. Obsidian's own *Relaunch* button in its settings keeps the flag, so there it starts in the tray again.
 - You can change the flag or turn this off in the plugin settings. It needs the tray icon.
 
 ## Reporting a problem

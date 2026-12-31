@@ -54,7 +54,7 @@ const remoteStub = { getCurrentWindow(){ return fakeWin; }, Tray, Menu, nativeIm
   ipcMain:{ on(ch,fn){ (ipcEvents[ch]=ipcEvents[ch]||[]).push(fn); }, removeListener(ch,fn){ ipcEvents[ch]=(ipcEvents[ch]||[]).filter(f=>f!==fn); } },
   BrowserWindow:{getAllWindows(){return otherVaultPresent ? [fakeWin,{id:99,isDestroyed(){return false;}}] : [fakeWin];}}, app:{
   commandLine: sharedCommandLine,
-  quit(){log.quit++; log.appQuit++; this._emit("before-quit");}, relaunch(){ log.closeSeq.push("app.relaunch"); }, exit(){ log.closeSeq.push("app.exit"); }, dock:{show(){}},
+  quit(){log.quit++; log.appQuit++; this._emit("before-quit");}, relaunch(...a){ log.relaunchArgs=a; log.closeSeq.push("app.relaunch"); }, exit(){ log.closeSeq.push("app.exit"); }, dock:{show(){}},
   emit(ev){ log.closeSeq.push("emit:"+ev); return true; },
   async getFileIcon(path){ log.iconPaths.push(path); return fileIconFactory(path); },
   prependListener(ev,fn){ (appEvents[ev]=appEvents[ev]||[]).unshift(fn); },
@@ -318,6 +318,19 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   remoteStub.app._emit("browser-window-created", {preventDefault(){}}, picker6);
   log.closeSeq=[]; p6.relaunch();
   ok(log.closeSeq.join(">")==="picker.destroy>emit:before-quit>app.relaunch>app.exit", "relaunch: destroy hidden picker → before-quit → relaunch → exit (order verified)");
+  // The tray's Relaunch comes back on screen after a hidden start: only the flag is dropped.
+  const processBefore=remoteStub.process, relaunchWith=(argv,extra)=>{ remoteStub.process={ argv, argv0:"obsidian", execPath:"C:\\Obsidian\\Obsidian.exe", ...extra }; const given=JSON.stringify(argv); log.closeSeq=[]; p6.relaunch(); return JSON.stringify(argv)!==given ? "argv was changed" : log.closeSeq.join(">")!=="emit:before-quit>app.relaunch>app.exit" ? "wrong order: "+log.closeSeq : JSON.stringify(log.relaunchArgs); };
+  ok(relaunchWith(["--user-data-dir=C:\\My profile","--hidden","obsidian://open?vault=A"])==='[{"args":["--user-data-dir=C:\\\\My profile","obsidian://open?vault=A"]}]', "★relaunch after a hidden start: the flag is dropped, every other argument stays");
+  ok(relaunchWith(["--hidden"])==='[{"args":[]}]', "★relaunch, started with nothing but the flag: no arguments are left");
+  ok(relaunchWith(["--hidden","--x","--hidden","--hidden-extra"])==='[{"args":["--x","--hidden-extra"]}]', "relaunch: the flag goes even if given twice, a similar argument stays");
+  ok(relaunchWith(["obsidian","--hidden","--x"])==='[{"args":["--x"]}]' && relaunchWith(["C:\\Obsidian\\Obsidian.exe","--x","--hidden"])==='[{"args":["--x"]}]', "relaunch on older Obsidian versions: the program is not passed twice");
+  ok(relaunchWith(["/usr/lib/obsidian/app.asar","--hidden"])==='[{"args":["/usr/lib/obsidian/app.asar"]}]', "relaunch with a separate Electron (Linux packages): the app path stays");
+  ok(relaunchWith(["--user-data-dir=C:\\x"])==="[]" && relaunchWith(["--hidden-extra"])==="[]", "relaunch without the flag: Electron repeats its arguments itself, as before");
+  p6.settings.startHiddenFlag=" --to-tray "; p6.settings.startHidden=false;
+  ok(relaunchWith(["--to-tray","--hidden"])==='[{"args":["--hidden"]}]', "relaunch with a custom flag: that one is dropped, also with start hidden switched off here (another vault may use it)");
+  p6.settings.startHiddenFlag="--hidden"; p6.settings.startHidden=true;
+  remoteStub.process={ get argv(){ throw new Error("no access"); } }; log.relaunchArgs=null; log.closeSeq=[]; p6.relaunch();
+  ok(JSON.stringify(log.relaunchArgs)==="[]" && log.closeSeq.at(-1)==="app.exit", "relaunch with unreadable arguments: still relaunches"); remoteStub.process=processBefore;
   p6.onunload();
 
   // ── issue #7: the app itself quitting (Cmd+Q, log out, shut down) must never be vetoed ──

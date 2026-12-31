@@ -76,7 +76,7 @@ interface ElectronApp {
 	removeListener(event: string, listener: ElectronListener): void;
 	emit(event: string): boolean;
 	quit(): void;
-	relaunch(): void;
+	relaunch(options?: { args: string[] }): void;
 	exit(code: number): void;
 	getFileIcon(
 		path: string,
@@ -102,7 +102,7 @@ interface ElectronRemote {
 	};
 	getCurrentWindow(): ElectronWindow;
 	// The main-process object — used to read the launch arguments (start-hidden flag).
-	process?: { argv: string[]; uptime?(): number };
+	process?: { argv: string[]; argv0?: string; execPath?: string; uptime?(): number };
 	Tray: new (icon: NativeImageLike) => ElectronTray;
 	Menu: { buildFromTemplate(template: MenuItemTemplate[]): unknown };
 	clipboard?: { writeText(text: string): void };
@@ -1086,13 +1086,17 @@ export default class BackgroundTrayPlugin extends Plugin {
 		}
 	}
 
+	private startHiddenFlag(): string {
+		return (this.settings.startHiddenFlag || "--hidden").trim();
+	}
+
 	// Launched with the flag (e.g. --hidden from an autostart entry)? Then boot into the tray.
 	// Only the windows Obsidian restores at launch should hide, not one the user opened. The
 	// consumed mark keeps a later reload of the same window from hiding it again.
 	private isStartHiddenRequested(): boolean {
 		if (!this.settings.startHidden) return false;
 		if (this.isStartHiddenConsumed()) return false;
-		const flag = (this.settings.startHiddenFlag || "--hidden").trim();
+		const flag = this.startHiddenFlag();
 		if (!flag) return false;
 		let argv: string[] = [];
 		try {
@@ -1394,6 +1398,24 @@ export default class BackgroundTrayPlugin extends Plugin {
 		}
 	}
 
+	// The launch arguments without the start-hidden flag, for a relaunch that comes back on screen.
+	// null = the flag is not among them: let Electron repeat them unchanged.
+	private argsWithoutStartHidden(): string[] | null {
+		try {
+			const proc = this.remote?.process;
+			const argv = proc?.argv;
+			const flag = this.startHiddenFlag();
+			if (!proc || !Array.isArray(argv) || !argv.includes(flag)) return null;
+			// Electron puts the program in front itself. Obsidian takes it off argv at startup, but
+			// versions before its command line interface left it there. Everything else has to stay:
+			// without --user-data-dir, for example, another profile would open.
+			const hasProgram = argv[0] === proc.execPath || argv[0] === proc.argv0;
+			return argv.slice(hasProgram ? 1 : 0).filter((arg) => arg !== flag);
+		} catch {
+			return null; // arguments unreachable → relaunch with all of them
+		}
+	}
+
 	relaunch() {
 		this.debugLog.add("Relaunch Obsidian");
 		try {
@@ -1412,7 +1434,9 @@ export default class BackgroundTrayPlugin extends Plugin {
 				// single-vault relaunch still works
 				this.debugLog.error("announcing the relaunch failed", e);
 			}
-			app?.relaunch();
+			const args = this.argsWithoutStartHidden();
+			if (args) app?.relaunch({ args });
+			else app?.relaunch();
 			app?.exit(0);
 		} catch (e) {
 			this.logError("relaunch failed", e);
