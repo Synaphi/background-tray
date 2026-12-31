@@ -45,7 +45,6 @@ interface ElectronWindow {
 	isDestroyed(): boolean;
 	isResizable(): boolean;
 	setSkipTaskbar(skip: boolean): void;
-	isFocusable?(): boolean;
 	setFocusable?(focusable: boolean): void;
 	on(event: "close", listener: (e: ElectronEvent) => void): void;
 	on(event: "ready-to-show" | "show", listener: () => void): void;
@@ -85,6 +84,7 @@ interface ElectronApp {
 	): Promise<NativeImageLike>;
 	commandLine?: {
 		hasSwitch(name: string): boolean;
+		getSwitchValue?(name: string): string;
 		appendSwitch(name: string, value?: string): void;
 	};
 	dock?: { show?: () => void };
@@ -95,7 +95,7 @@ interface ElectronRemote {
 	BrowserWindow?: { getAllWindows(): ElectronWindow[] };
 	getCurrentWindow(): ElectronWindow;
 	// The main-process object — used to read the launch arguments (start-hidden flag).
-	process?: { argv: string[] };
+	process?: { argv: string[]; uptime?(): number };
 	Tray: new (icon: NativeImageLike) => ElectronTray;
 	Menu: { buildFromTemplate(template: MenuItemTemplate[]): unknown };
 	clipboard?: { writeText(text: string): void };
@@ -109,8 +109,8 @@ interface BackgroundTraySettings {
 	runInBackground: boolean;
 	createTrayIcon: boolean;
 	focusOnRelaunch: boolean;
-	// Launch hidden when Obsidian was started with --hidden (or a custom flag). Lets an
-	// autostart entry boot Obsidian straight into the tray with no window flash.
+	// Launch hidden when Obsidian was started with --hidden (or a custom flag), for autostart
+	// entries. Obsidian shows its window before plugins load, so it is still visible briefly.
 	startHidden: boolean;
 	startHiddenFlag: string;
 	trayIconPath: string;
@@ -130,6 +130,10 @@ const DEFAULT_SETTINGS: BackgroundTraySettings = {
 // How long an app-wide quit may take (Obsidian can hold it to finish saving) before we conclude
 // that something cancelled it and go back to hiding on close.
 const APP_QUIT_GRACE_MS = 10_000;
+
+// A vault window whose page started later than this after Obsidian itself was not part of the
+// launch. Generous, because a computer that is still booting is slow.
+const LAUNCH_WINDOW_MS = 120_000;
 
 // Reach the Electron main-process module from the renderer. The path differs between builds,
 // so fall back; going through window.require avoids the static-import lint rules.
@@ -194,8 +198,11 @@ export default class BackgroundTrayPlugin extends Plugin {
 	private startHiddenShowGuard: (() => void) | null = null;
 	// Grace timer that releases the start-hidden guard if nothing asks for the window.
 	private startHiddenTimer: number | null = null;
-	// Focusable state to put back when the window is first shown (undefined = untouched).
-	private startHiddenWasFocusable: boolean | undefined = undefined;
+	// Hidden and still waiting for the layout: pop-outs restored with it go to the tray too.
+	private hideRestoredPopouts = false;
+	// True until Obsidian's first layout is complete. Not workspace.layoutReady: that also turns
+	// false for a moment when the user switches workspaces, without a new onLayoutReady call.
+	private layoutPending = true;
 
 	async onload() {
 		// Before the first await: onunload needs both, even if the plugin is switched off right away.
@@ -229,10 +236,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 			this.win = null;
 		}
 
-		// ★ Start hidden: swallow the show requests Electron makes while the window is still
-		// coming up, BEFORE the first await below. Doing it here (synchronously, right after we
-		// have the window) is what removes the visible flash — a hide() after an await lands a
-		// frame too late and the window is already on screen.
+		// ★ Start hidden: hide as soon as we have the window, before the next await. Obsidian has
+		// already shown it by now (about 0.3 s, measured), so this keeps the flash short.
 		const startHidden = this.settings.createTrayIcon && this.isStartHiddenRequested();
 		if (startHidden) this.applyStartHidden();
 
@@ -253,12 +258,16 @@ export default class BackgroundTrayPlugin extends Plugin {
 		if (this.settings.createTrayIcon) await this.createTray();
 
 		// Start hidden was applied above; if the tray icon could not be created there is no way
-		// back, so restore and show the window instead of leaving an invisible process.
-		if (startHidden && !this.tray) this.showWindow();
+		// back, so restore and show the window instead of leaving an invisible process. An app quit
+		// in the meantime also leaves no tray icon, but then nothing should pop up.
+		if (startHidden && !this.tray && !this.isAppQuitting()) this.showWindow();
 
 		// In some environments app.vault.getName() is still empty during onload → resolve the vault
 		// name again once the layout is ready and re-apply the tray labels.
-		this.app.workspace?.onLayoutReady?.(() => this.refreshTrayLabels());
+		this.app.workspace?.onLayoutReady?.(() => {
+			this.refreshTrayLabels();
+			this.finishHiddenLayout();
+		});
 
 		this.addCommand({
 			id: "toggle-window",
@@ -281,8 +290,9 @@ export default class BackgroundTrayPlugin extends Plugin {
 
 	onunload() {
 		if (this.closeRecoveryTimer) clearTimeout(this.closeRecoveryTimer);
-		// Stop forcing the window hidden, or disabling the plugin would leave it invisible.
+		// Stop re-hiding the window. This does not show it: a hidden window stays hidden.
 		this.releaseStartHiddenGuard();
+		this.hideRestoredPopouts = false;
 		// Cleanup checklist from 01. Spec §3.4 — turning the plugin off restores everything.
 		this.hiddenMonitor.stop();
 		this.debugLog.add("plugin unloaded");
@@ -330,7 +340,12 @@ export default class BackgroundTrayPlugin extends Plugin {
 			this.appQuitTimer = setTimeout(() => {
 				this.debugLog.add("the quit was cancelled: hiding on close again");
 				this.registerAppQuitWatch();
-				if (this.settings.createTrayIcon && !this.tray) void this.createTray();
+				if (this.settings.createTrayIcon && !this.tray)
+					void this.createTray().then(() => {
+						// No tray icon and no window would leave no way back.
+						if (!this.tray && !this.isAppQuitting() && this.win?.isVisible() === false)
+							this.showWindow();
+					});
 			}, APP_QUIT_GRACE_MS);
 		};
 		try {
@@ -427,12 +442,21 @@ export default class BackgroundTrayPlugin extends Plugin {
 		const original = window.open;
 		if (typeof original !== "function") return;
 		const opened = this.openedWindows;
+		const onOpened = () => {
+			if (!this.hideRestoredPopouts) return;
+			// Obsidian shows the new window right after this call returns, or in a microtask it
+			// queues then. Two microtasks later both have happened, and nothing was painted yet.
+			queueMicrotask(() => queueMicrotask(() => this.sweepRestoredPopouts()));
+		};
 		const wrapper = function (
 			this: unknown,
 			...args: Parameters<typeof window.open>
 		): ReturnType<typeof window.open> {
 			const w = original.apply(window, args);
-			if (w) opened.add(w);
+			if (w) {
+				opened.add(w);
+				onOpened();
+			}
 			return w;
 		};
 		this.originalWindowOpen = original;
@@ -533,6 +557,24 @@ export default class BackgroundTrayPlugin extends Plugin {
 			}
 		}
 		return out;
+	}
+
+	// Hidden before the layout is ready (hidden start, or closed while loading): Obsidian still
+	// restores the pop-outs saved with the layout and shows each one. Send them to the tray with
+	// the main window, until the layout is complete or the user asks for the window.
+	private sweepRestoredPopouts() {
+		if (this.hideRestoredPopouts) this.hideSecondaries();
+	}
+
+	private finishHiddenLayout() {
+		this.layoutPending = false;
+		// Same delay as in patchWindowOpen, in case the last pop-out was opened just now.
+		queueMicrotask(() =>
+			queueMicrotask(() => {
+				this.sweepRestoredPopouts();
+				this.hideRestoredPopouts = false;
+			})
+		);
 	}
 
 	// Hide the visible secondary windows and remember them for showWindow().
@@ -908,18 +950,39 @@ export default class BackgroundTrayPlugin extends Plugin {
 		return (text || vault).slice(0, 127);
 	}
 
-	// ── Window actions ───────────────────────────────
 	// ── Start hidden ─────────────────────────────────
-	private static readonly START_HIDDEN_DONE_SWITCH =
-		"background-tray-start-hidden-done";
 	private static readonly START_HIDDEN_CONSUMED_KEY =
 		"__backgroundTrayStartHiddenConsumed";
+	// Set once by the first vault that is done with its hidden start; the value is Obsidian's
+	// running time then, in ms. Obsidian creates all restored windows at once, long before that.
+	private static readonly LAUNCH_OVER_SWITCH = "background-tray-launch-over";
+
+	// How long Obsidian itself has been running, in ms. null = unknown.
+	private obsidianUptime(): number | null {
+		try {
+			const s = this.remote?.process?.uptime?.();
+			return typeof s === "number" ? s * 1000 : null;
+		} catch {
+			return null;
+		}
+	}
+
+	// Obsidian's id of this vault, "" if it is not available.
+	private vaultId(): string {
+		return (this.app as unknown as { appId?: string }).appId ?? "";
+	}
+
+	// One mark per vault: a slow vault still goes to the tray after the user opened a faster one.
+	private startHiddenDoneSwitch(): string {
+		const id = this.vaultId();
+		return "background-tray-start-hidden-done" + (id ? `-${id}` : "");
+	}
 
 	private isStartHiddenConsumed(): boolean {
 		try {
 			const cmdLine = this.remote?.app?.commandLine;
 			if (cmdLine && typeof cmdLine.hasSwitch === "function") {
-				return cmdLine.hasSwitch(BackgroundTrayPlugin.START_HIDDEN_DONE_SWITCH);
+				return cmdLine.hasSwitch(this.startHiddenDoneSwitch());
 			}
 		} catch {
 			/* commandLine unreachable → fall back to globalThis */
@@ -939,7 +1002,10 @@ export default class BackgroundTrayPlugin extends Plugin {
 		try {
 			const cmdLine = this.remote?.app?.commandLine;
 			if (cmdLine && typeof cmdLine.appendSwitch === "function") {
-				cmdLine.appendSwitch(BackgroundTrayPlugin.START_HIDDEN_DONE_SWITCH);
+				cmdLine.appendSwitch(this.startHiddenDoneSwitch());
+				const over = BackgroundTrayPlugin.LAUNCH_OVER_SWITCH;
+				if (!cmdLine.hasSwitch(over))
+					cmdLine.appendSwitch(over, String(Math.round(this.obsidianUptime() ?? 0)));
 				return;
 			}
 		} catch {
@@ -955,9 +1021,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 	}
 
 	// Launched with the flag (e.g. --hidden from an autostart entry)? Then boot into the tray.
-	// Only applies once per Obsidian launch so re-enabling the plugin or opening another vault
-	// will not hide the window again. The consumed mark is set when the guard is released so
-	// multiple vaults restored together at startup all hide.
+	// Only the windows Obsidian restores at launch should hide, not one the user opened. The
+	// consumed mark keeps a later reload of the same window from hiding it again.
 	private isStartHiddenRequested(): boolean {
 		if (!this.settings.startHidden) return false;
 		if (this.isStartHiddenConsumed()) return false;
@@ -983,18 +1048,81 @@ export default class BackgroundTrayPlugin extends Plugin {
 			}
 		}
 		if (!Array.isArray(argv)) return false;
-		return argv.includes(flag);
+		if (!argv.includes(flag)) return false;
+		if (this.wasOpenedByUser(argv)) {
+			this.debugLog.add("not starting hidden: the window was opened or already in use after the launch");
+			this.markStartHiddenConsumed();
+			return false;
+		}
+		return true;
 	}
 
-	// Hide the window as early as possible and keep it hidden until the user asks for it
-	// (tray click, command, second launch). Because a renderer plugin cannot patch main-process
-	// BrowserWindow.show() through @electron/remote (overriding win.show only mutates the
-	// renderer's proxy wrapper), we hide immediately, drop it from the taskbar, make it
-	// unfocusable, and listen for main-process ready-to-show / show events to re-hide it.
+	// The flag stays in argv for as long as Obsidian runs, so tell a window restored at launch
+	// from one the user opened, for example in the vault picker.
+	private wasOpenedByUser(argv: string[]): boolean {
+		// The plugin was switched on in a window that is already in use.
+		if (this.app.workspace?.layoutReady) return true;
+		// Until the layout is ready, Obsidian keeps the link, file or command here that it opened
+		// this window for. A link or file in the launch arguments belongs to the hidden start.
+		const w = window as unknown as Record<string, unknown>;
+		const file = w.OBS_OPEN_FILE;
+		const fromLaunch = argv.some(
+			(a) =>
+				a.startsWith("obsidian://") ||
+				(typeof file === "string" && resolve(a) === resolve(file))
+		);
+		if (
+			!fromLaunch &&
+			[w.OBS_ACT, w.OBS_OPEN_FILE, w.cliQueue].some((v) => v && typeof v !== "function")
+		)
+			return true;
+		let launchOver: number | null = null;
+		try {
+			const cmdLine = this.remote?.app?.commandLine;
+			const over = BackgroundTrayPlugin.LAUNCH_OVER_SWITCH;
+			if (cmdLine?.hasSwitch(over)) launchOver = Number(cmdLine.getSwitchValue?.(over)) || 0;
+		} catch {
+			/* commandLine unreachable → the checks below */
+		}
+		const uptime = this.obsidianUptime();
+		// Nothing to compare times with → only what loads before the launch is over hides.
+		if (uptime === null) return launchOver !== null;
+		const now = Date.now();
+		// Obsidian stamps a vault with the current time when the user opens it, but not when it
+		// restores it at launch (same in 1.12 and 1.16).
+		try {
+			const { ipcRenderer } = (
+				window as unknown as {
+					require: (id: string) => {
+						ipcRenderer: { sendSync(channel: string): unknown };
+					};
+				}
+			).require("electron");
+			const vaults = ipcRenderer.sendSync("vault-list") as
+				| Record<string, { ts?: number } | undefined>
+				| null;
+			const ts = vaults?.[this.vaultId()]?.ts ?? 0;
+			// Not later than now: at boot the clock can still be behind the last session.
+			if (ts >= now - uptime && ts <= now) return true;
+		} catch {
+			/* private API changed → rely on the page's age */
+		}
+		// Opened later in some other way: this page was started after the launch was over. None of
+		// these values depends on the clock, which may be corrected right after boot.
+		const pageStart = uptime - performance.now();
+		return pageStart > (launchOver || LAUNCH_WINDOW_MS);
+	}
+
+	// Hide the window as early as possible and, for the first 10 s, hide it again if something
+	// other than the user (tray click, command, second launch) shows it. Because a renderer plugin
+	// cannot patch main-process BrowserWindow.show() through @electron/remote (overriding win.show
+	// only mutates the renderer's proxy wrapper), we hide immediately, drop it from the taskbar,
+	// make it unfocusable, and listen for main-process ready-to-show / show events to re-hide it.
 	private applyStartHidden() {
 		const win = this.win;
 		if (!win) return;
 		this.startHiddenPending = true;
+		this.hideRestoredPopouts = true;
 
 		const hide = () => {
 			if (!this.startHiddenPending) return;
@@ -1003,8 +1131,12 @@ export default class BackgroundTrayPlugin extends Plugin {
 				// Unconditional: isVisible() can still report false while Electron has already
 				// queued the map, and skipping the hide there is what let the window appear.
 				this.win.hide();
-			} catch {
-				/* ignore hide failure */
+				// Same bookkeeping as hideWindow(): one line per hide, and watch the hidden window.
+				if (!this.hiddenMonitor.active)
+					this.debugLog.add("started hidden in the tray");
+				this.hiddenMonitor.start();
+			} catch (e) {
+				this.debugLog.error("starting hidden failed", e);
 			}
 		};
 
@@ -1018,7 +1150,6 @@ export default class BackgroundTrayPlugin extends Plugin {
 			/* unsupported on some platforms */
 		}
 		try {
-			this.startHiddenWasFocusable = win.isFocusable?.() ?? true;
 			win.setFocusable?.(false);
 		} catch {
 			/* unsupported on some platforms */
@@ -1029,7 +1160,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 			win.on("ready-to-show", this.startHiddenShowGuard);
 			win.on("show", this.startHiddenShowGuard);
 		} catch (e) {
-			console.error("Background Tray: failed to guard the start-hidden window", e);
+			this.logError("failed to guard the start-hidden window", e);
 			this.startHiddenShowGuard = null;
 		}
 		// A slow machine can paint well after onload; stop guarding and release the timer.
@@ -1042,14 +1173,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 
 	// The user asked for the window (or the grace period expired): stop forcing it hidden.
 	private releaseStartHiddenGuard() {
-		if (
-			!this.startHiddenPending &&
-			!this.startHiddenTimer &&
-			!this.startHiddenShowGuard &&
-			this.startHiddenWasFocusable === undefined
-		) {
-			return;
-		}
+		if (!this.startHiddenPending) return;
 		// Mark once the first guard releases so vaults restored together at startup all hide,
 		// while any vault opened afterwards stays visible.
 		this.markStartHiddenConsumed();
@@ -1063,13 +1187,12 @@ export default class BackgroundTrayPlugin extends Plugin {
 		} catch {
 			/* unsupported on some platforms */
 		}
-		if (this.startHiddenWasFocusable !== undefined) {
-			try {
-				this.win?.setFocusable?.(this.startHiddenWasFocusable);
-			} catch {
-				/* unsupported on some platforms */
-			}
-			this.startHiddenWasFocusable = undefined;
+		try {
+			// Vault windows are always focusable. Do not restore a value read earlier: after a page
+			// reload during the guard that would be our own "false".
+			this.win?.setFocusable?.(true);
+		} catch {
+			/* unsupported on some platforms */
 		}
 		const guard = this.startHiddenShowGuard;
 		if (!guard) return;
@@ -1089,6 +1212,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		this.startHiddenShowGuard = null;
 	}
 
+	// ── Window actions ───────────────────────────────
 	toggleWindow() {
 		const win = this.win;
 		if (!win) return;
@@ -1108,6 +1232,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		const win = this.win;
 		if (!win) return;
 		this.releaseStartHiddenGuard();
+		this.hideRestoredPopouts = false;
 		let shown = false;
 		try {
 			if (win.isMinimized()) win.restore();
@@ -1132,6 +1257,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 		const win = this.win;
 		if (!win) return;
 		this.hideSecondaries();
+		// Hidden while still loading: the pop-outs that come with the layout belong in the tray too.
+		if (this.layoutPending) this.hideRestoredPopouts = true;
 		try {
 			win.hide();
 			// One close reaches this twice (beforeunload, then the close event): log it once.
@@ -1232,7 +1359,7 @@ export default class BackgroundTrayPlugin extends Plugin {
 		this.debugLog.error(what, e);
 	}
 
-	// Never the icon path or the tooltip text: both can contain private names.
+	// Never the icon path, the tooltip text or the launch flag: they can contain private names.
 	private describeSettings(): string {
 		const s = this.settings;
 		const onOff = (v: boolean) => (v ? "on" : "off");
@@ -1240,6 +1367,8 @@ export default class BackgroundTrayPlugin extends Plugin {
 			`run in background ${onOff(s.runInBackground)}`,
 			`tray icon ${onOff(s.createTrayIcon)}`,
 			`focus on relaunch ${onOff(s.focusOnRelaunch)}`,
+			`start hidden ${onOff(s.startHidden)}`,
+			`custom launch flag ${onOff(s.startHiddenFlag !== DEFAULT_SETTINGS.startHiddenFlag)}`,
 			`custom icon ${onOff(!!s.trayIconPath)}`,
 		].join(", ");
 	}
@@ -1337,7 +1466,7 @@ class BackgroundTraySettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("Start hidden in the tray")
 			.setDesc(
-				"When Obsidian is launched with the flag below, it hides in the tray once the plugin loads. The window may appear briefly. Without the flag, it opens as usual."
+				"When Obsidian is launched with the flag below, it hides in the tray once the plugin loads. The window may appear briefly. Without the flag, it opens as usual. Needs the tray icon."
 			)
 			.addToggle((t) =>
 				t

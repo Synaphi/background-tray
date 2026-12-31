@@ -39,11 +39,14 @@ const emptyFileIcon = {isEmpty(){return true;}};
 let fileIconFactory = () => emptyFileIcon;
 let otherVaultPresent = true;
 // Shared Electron main-process commandLine stub across simulated vault windows.
-const cmdLineSwitches = new Set();
+const cmdLineSwitches = new Map();
 const sharedCommandLine = {
   hasSwitch(name){ return cmdLineSwitches.has(name); },
-  appendSwitch(name){ cmdLineSwitches.add(name); },
+  getSwitchValue(name){ return cmdLineSwitches.get(name) ?? ""; },
+  appendSwitch(name, value=""){ cmdLineSwitches.set(name, value); },
 };
+// What Obsidian answers to "vault-list": { vaultId: { path, ts, open } }. ts = last opened by the user.
+let vaultList = {}; const ipcCalls = [];
 // Registry of app (main-process) events — used to exercise the single-instance relaunch path.
 const appEvents = {};
 const remoteStub = { getCurrentWindow(){ return fakeWin; }, Tray, Menu, nativeImage,
@@ -65,7 +68,7 @@ const remoteStub = { getCurrentWindow(){ return fakeWin; }, Tray, Menu, nativeIm
 Module._load = function(req, parent, isMain){
   if (req === "obsidian") return obsidianStub;
   if (req === "@electron/remote") return remoteStub;
-  if (req === "electron") return { remote: remoteStub };
+  if (req === "electron") return { remote: remoteStub, ipcRenderer: { sendSync(ch){ ipcCalls.push(ch); return ch==="vault-list" ? vaultList : null; } } };
   return origLoad.apply(this, arguments);
 };
 
@@ -501,13 +504,20 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
     setSkipTaskbar(v){ this.skipTaskbar = v; }, isFocusable(){ return this.focusable; }, setFocusable(v){ this.focusable = v; },
   };
   remoteStub.app = { ...savedApp, commandLine: sharedCommandLine };
-  remoteStub.process = { argv: ["obsidian", "--hidden"] };
+  remoteStub.process = { argv: ["obsidian", "--hidden"], uptime: () => process.uptime() };
   remoteStub.getCurrentWindow = () => laterWin;
   delete globalThis.__backgroundTrayStartHiddenConsumed;
-  const pSecondVault = new PluginClass(mkApp({ getName(){ return "SecondVault"; }, adapter:{} }), { id: "background-tray" });
-  await pSecondVault.onload();
+  const secondVault = async (ts) => {
+    laterWin._visible = true; laterWin.hidden = 0; vaultList = { v2: { path: "y", ts, open: true } };
+    const a = mkApp({ getName(){ return "SecondVault"; }, adapter:{} }); a.appId = "v2";
+    const q = new PluginClass(a, { id: "background-tray" }); await q.onload(); return q;
+  };
+  const pSecondVault = await secondVault(Date.now());
   ok(laterWin.hidden === 0 && laterWin._visible === true, "start-hidden: a vault opened after the first window was shown stays visible");
-  pSecondVault.onunload();
+  pSecondVault.onunload(); cmdLineSwitches.delete("background-tray-start-hidden-done-v2");
+  const pSlowVault = await secondVault(1);
+  ok(laterWin._visible === false, "★start-hidden: a restored vault that loads after the first one was opened still goes to the tray");
+  pSlowVault.onunload(); vaultList = {};
   remoteStub.app = savedApp;
   remoteStub.getCurrentWindow = savedGetCurrentWindow;
 
@@ -532,11 +542,180 @@ const p = new PluginClass(app, { id:"background-tray", version:"0.0.0" });
   remoteStub.Tray = function() { throw new Error("no tray"); };
   const shownBeforeNoTray = log.shown;
   const pNoTray = new PluginClass(app, { id: "background-tray" });
-  await pNoTray.onload();
+  const plainShow = fakeWin.show; // like Electron: showing the window fires "show", which the guard listens to
+  fakeWin.show = function () { plainShow.call(this); setImmediate(() => (log.listeners["show"] || []).slice().forEach((f) => f())); };
+  await pNoTray.onload(); await wait(5);
+  fakeWin.show = plainShow;
   ok(pNoTray.tray === null && log.shown > shownBeforeNoTray && fakeWin._visible === true, "start-hidden: restores and shows the window if tray creation fails");
   pNoTray.onunload();
 
   remoteStub.Tray = origTray;
+
+  // ── start hidden together with the app-quit watch and the debug log ──
+  const startHiddenNow = async (settings, { argv=["obsidian", settings?.startHiddenFlag ?? "--hidden"], uptime, inApp=app, sameLaunch=false }={}) => {
+    if(!sameLaunch) resetStartHiddenConsumed(); log.closeAttempted=false; log.cancelClose=false; fakeWin._visible=true; log.focusable=true; log.skipTaskbar=false;
+    remoteStub.process={ argv, ...(uptime===undefined ? {} : { uptime:()=>uptime }) };
+    const q=new PluginClass(inApp, {id:"background-tray", version:"0.0.0"}); if(settings) q._data=settings; await q.onload(); return q;
+  };
+  const lines=()=>JSON.parse(storage.get(KEY)).map(l=>l.slice(l.indexOf(" ")+1));
+  storage.clear();
+  const p11=await startHiddenNow();
+  ok(!storage.has(KEY) && !p11.hiddenMonitor.active, "hidden start with the debug log off: nothing stored, no watch");
+  p11.onunload();
+
+  storage.set(KEY,"[]");
+  const p12=await startHiddenNow({ startHiddenFlag:"--SecretFlag" });
+  (log.listeners["show"]||[]).slice().forEach(fn=>fn());
+  ok(lines().filter(l=>l==="started hidden in the tray").length===1 && p12.hiddenMonitor.active, "hidden start with the debug log on: one line, and the hidden window is watched");
+  p12.showWindow();
+  ok(/^window shown \(hidden for /.test(lines().pop()) && !p12.hiddenMonitor.active, "first show after a hidden start: the log says how long it was hidden");
+  ok(/start hidden on, custom launch flag on/.test(storage.get(KEY)) && !/SecretFlag/.test(storage.get(KEY)), "★the launch flag text never reaches the log");
+  p12.onunload(); storage.clear();
+
+  // The app quits (log out, shut down) while the window is still held hidden.
+  const p13=await startHiddenNow();
+  ok(closeOnce()===true, "guarded hidden start: a plain close is still vetoed");
+  remoteStub.callbackDelay=30; remoteStub.app._emit("before-quit");
+  ok(closeOnce()===false && p13.tray===null && fakeWin._visible===false, "★guarded hidden start: an app quit passes through and nothing is shown");
+  p13.onunload(); await wait(40); delete remoteStub.callbackDelay;
+  ok(p13.appQuitTimer===null && p13.startHiddenTimer===null && (appEvents["before-quit"]||[]).length===0 && (log.listeners["show"]||[]).length===0, "unload during that quit: both timers and all listeners are gone");
+
+  // Both 10 s timers run out: the guard ends, the quit was cancelled, the window stays in the tray.
+  global.setTimeout=(fn,ms,...a)=>realSetTimeout(fn, ms===10000?40:ms, ...a);
+  const p14=await startHiddenNow(); const shown14=log.shown;
+  remoteStub.app._emit("before-quit"); closeOnce();
+  await wait(90); global.setTimeout=realSetTimeout;
+  ok(p14.startHiddenPending===false && log.focusable===true && fakeWin._visible===false && log.shown===shown14, "both grace periods over: guard released, window still in the tray");
+  ok(p14.tray!==null && closeOnce()===true, "cancelled quit after a hidden start: tray icon and hiding on close are back");
+  p14.toggleWindow();
+  ok(fakeWin._visible===true, "…and the tray icon opens the window");
+  p14.onunload();
+
+  global.setTimeout=(fn,ms,...a)=>realSetTimeout(fn, ms===10000?40:ms, ...a);
+  const p14b=await startHiddenNow(); remoteStub.app._emit("before-quit"); closeOnce();
+  remoteStub.Tray=function(){ throw new Error("no tray"); };
+  await wait(90); global.setTimeout=realSetTimeout; remoteStub.Tray=origTray;
+  ok(p14b.tray===null && fakeWin._visible===true, "cancelled quit, but the tray icon cannot be created again: the window comes back");
+  p14b.onunload();
+
+  // ── start hidden: only what Obsidian restores at launch, never a window the user opened ──
+  const vaultApp = (id, layoutReady=false) => { const a=mkApp({ getName(){ return id; }, adapter:{} }); a.appId=id; a.workspace.layoutReady=layoutReady; return a; };
+  const hides = async (settings, opts) => { const q=await startHiddenNow(settings, opts); const hidden=!fakeWin._visible; q.onunload(); return hidden; };
+  const old=Date.now()-86400000, nodeUp=process.uptime(); // page start in Node = process start
+  vaultList={ v1:{ path:"x", ts:old, open:true } };
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }), "start-hidden: a vault restored at launch hides");
+  vaultList={ v1:{ path:"x", ts:Date.now(), open:true } };
+  ok(!await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }), "★start-hidden: a vault the user just opened (vault picker) stays visible");
+  vaultList={ v1:{ path:"x", ts:old, open:true } };
+  ok(!await hides(null, { uptime:nodeUp, inApp:vaultApp("v1"), sameLaunch:true }), "…also after a reload of its window");
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v3"), sameLaunch:true }), "…and does not use up the hidden start of a vault that is still loading");
+  vaultList={ v1:{ path:"x", ts:Date.now()-30000, open:true } };
+  ok(!await hides(null, { uptime:nodeUp+60, inApp:vaultApp("v1") }), "start-hidden: picked 30 s ago, 60 s after launch → stays visible");
+  vaultList={ v1:{ path:"x", ts:Date.now()-process.uptime()*1000-5000, open:true } };
+  ok(await hides(null, { uptime:process.uptime(), inApp:vaultApp("v1") }), "start-hidden: opened 5 s before this launch → hides");
+  vaultList={ v1:{ path:"x", ts:old, open:true } };
+  // No stamp and no link (Obsidian.exe <vault folder>): only the time tells. v1 ends the launch at `nodeUp` seconds.
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }) && !await hides(null, { uptime:nodeUp+40, inApp:vaultApp("v2"), sameLaunch:true }), "★start-hidden: a window created after the first vault was done with its hidden start stays visible");
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v3"), sameLaunch:true }), "…but one created at launch that is only slow to load hides");
+  const pageAge=performance.now; performance.now=()=>59000;
+  const slowHides=await hides(null, { uptime:60, inApp:vaultApp("v4"), sameLaunch:true }); performance.now=()=>21000;
+  ok(slowHides && !await hides(null, { uptime:61, inApp:vaultApp("v5"), sameLaunch:true }), "…and that slow vault does not extend the launch"); performance.now=pageAge;
+  global.window.OBS_ACT={action:"open"}; const withLink=["obsidian","--hidden","obsidian://open?vault=x"];
+  ok(await hides(null, { argv:withLink, uptime:nodeUp, inApp:vaultApp("v1") }) && !await hides(null, { argv:withLink, uptime:nodeUp+40, inApp:vaultApp("v2"), sameLaunch:true }), "★start-hidden: launched with a link, then another link → that second vault stays visible");
+  delete global.window.OBS_ACT;
+  ok(await hides(null, { inApp:vaultApp("v1") }) && !await hides(null, { inApp:vaultApp("v2"), sameLaunch:true }), "start-hidden: running time unknown → hides at launch, but not a vault opened after the first one was done");
+  for (const [key,value] of [["OBS_ACT",{action:"open"}],["OBS_OPEN_FILE","note.md"],["cliQueue",[{}]]]) {
+    global.window[key]=value;
+    ok(!await hides(null, { uptime:nodeUp+20, inApp:vaultApp("v1") }), `★start-hidden: a window opened for a link, file or command stays visible (${key})`);
+    global.window[key]=()=>{}; ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }), "…but Obsidian's own handler there is no sign of that");
+    if(key==="OBS_ACT"){ global.window[key]=value; ok(await hides(null, { argv:["obsidian","--hidden","obsidian://open?vault=x"], uptime:nodeUp, inApp:vaultApp("v1") }), "start-hidden: launched with the flag and a link → hides"); }
+    delete global.window[key];
+  }
+  const note=require("path").resolve("vault","note.md"); global.window.OBS_OPEN_FILE=note;
+  ok(await hides(null, { argv:["obsidian","--hidden",note], uptime:nodeUp, inApp:vaultApp("v1") }), "start-hidden: launched with the flag and a note → hides");
+  ok(!await hides(null, { argv:["obsidian","--hidden",note+"x"], uptime:nodeUp, inApp:vaultApp("v1") }), "…but another note opened by the user stays visible"); delete global.window.OBS_OPEN_FILE;
+  vaultList={ v1:{ path:"x", ts:old, open:true }, v2:{ path:"y", ts:Date.now(), open:true } };
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }), "start-hidden: another vault's stamp does not count");
+  ok(!await hides(null, { uptime:nodeUp, inApp:vaultApp("v2") }), "…and the stamped vault itself stays visible, wherever it is in the list");
+  ok(!await hides(null, { uptime:nodeUp+150, inApp:vaultApp("v1") }), "start-hidden: a window opened long after launch without any other sign stays visible");
+  const perfNow=performance.now; performance.now=()=>200000;
+  ok(await hides(null, { uptime:205, inApp:vaultApp("v1") }), "start-hidden: page started at once but took minutes to reach the plugin → hides"); performance.now=perfNow;
+  ok(!await hides(null, { uptime:nodeUp, inApp:vaultApp("v1", true) }), "start-hidden: switching the plugin on in an open window does not hide it");
+  vaultList={ v1:{ path:"x", ts:Date.now()+3600000, open:true } };
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }), "start-hidden: clock behind the last session at boot → a restored vault still hides");
+  ok(await hides(null, { uptime:nodeUp+90, inApp:vaultApp("v1") }), "start-hidden: a slow boot (90 s until the page starts) still hides");
+  vaultList=null;
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }), "start-hidden: no vault list → falls back to the page's age");
+  global.window.require=(id)=>{ if(id==="electron") throw new Error("gone"); return origWinRequire(id); };
+  ok(await hides(null, { uptime:nodeUp, inApp:vaultApp("v1") }), "start-hidden: vault list unreachable → no crash, still hides"); global.window.require=origWinRequire;
+  vaultList={};
+  ipcCalls.length=0;
+  ok(!await hides(null, { argv:["obsidian"], uptime:nodeUp }) && ipcCalls.length===0, "no flag: the window stays, and Obsidian is not even asked for its vaults");
+  ok(!await hides({ startHidden:false }), "start-hidden switched off: the flag does nothing");
+  const hiddenBefore=log.hidden;
+  ok(!await hides({ createTrayIcon:false }) && log.hidden===hiddenBefore, "start-hidden without a tray icon: the window stays, without a blink");
+  ok(!await hides({ startHiddenFlag:"--tray" }, { argv:["obsidian","--hidden"] }) && await hides({ startHiddenFlag:"--tray" }), "custom flag: only that flag hides");
+  ok(!await hides(null, { argv:["obsidian","obsidian://open?file=a--hidden-b"] }), "the flag has to be a whole argument");
+
+  // Unload during the guard, and the guard running out.
+  const guardGone=(q)=>q.startHiddenTimer===null && log.focusable===true && log.skipTaskbar===false && (log.listeners["show"]||[]).length===0 && (log.listeners["ready-to-show"]||[]).length===0 && cmdLineSwitches.has("background-tray-start-hidden-done");
+  const p15=await startHiddenNow(); p15.onunload();
+  ok(guardGone(p15), "unload during the guard: timer, listeners, taskbar and focus are restored and the launch is marked done");
+  let graceMs=0, grace=null; const stubTimeout=global.window.setTimeout;
+  global.window.setTimeout=(fn,ms)=>{ graceMs=ms; grace=fn; return stubTimeout(()=>{},0); };
+  const p16=await startHiddenNow(); global.window.setTimeout=stubTimeout;
+  ok(graceMs===10000 && p16.startHiddenPending, "the guard is set for 10 s"); grace();
+  ok(guardGone(p16) && fakeWin._visible===false, "guard over: everything restored, the window stays in the tray");
+  p16.onunload();
+  let visibleAtLookup=null; fileIconFactory=()=>{ visibleAtLookup??=fakeWin._visible; return emptyFileIcon; };
+  const p17=await startHiddenNow(); fileIconFactory=()=>emptyFileIcon;
+  ok(visibleAtLookup===false, "the window is hidden before the tray icon is looked up"); p17.onunload();
+  let shownInQuit=null; fileIconFactory=async()=>{ remoteStub.app._emit("before-quit"); closeOnce(); return emptyFileIcon; };
+  const p17b=await startHiddenNow(); fileIconFactory=()=>emptyFileIcon; shownInQuit=fakeWin._visible;
+  ok(!p17b.tray && shownInQuit===false, "★app quit while the tray icon is still being looked up: no window pops up"); p17b.onunload();
+  log.focusable=false; // left over from a page reload during the guard (onunload does not run then)
+  const p18=new PluginClass(app, {id:"background-tray"}); resetStartHiddenConsumed(); await p18.onload(); p18.showWindow();
+  ok(log.focusable===true, "★reload during the guard: the window can take focus again"); p18.onunload();
+
+  // Pop-outs that come back with the layout. Obsidian 1.12 shows them at once, 1.16 in a microtask.
+  const layoutApp=()=>{ const a=mkApp(app.vault); const cbs=[]; a.workspace.onLayoutReady=(cb)=>cbs.push(cb); a.layoutDone=()=>cbs.forEach(cb=>cb()); return a; };
+  const popout=(how)=>{ const w=global.window.open("about:blank"); const e=w.electronWindow; e._visible=false; if(how==="now") e.show(); if(how==="microtask") queueMicrotask(()=>e.show()); return e; };
+  const a19=layoutApp(), p19=await startHiddenNow(null, { inApp:a19 });
+  const now=popout("now"); await wait(5);
+  ok(now.shown===1 && !now._visible, "★hidden start: a pop-out restored with the layout goes to the tray too");
+  const micro=popout("microtask"); for(let i=0;i<4;i++) await null; // no timers: nothing may be painted in between
+  ok(micro.shown===1 && !micro._visible, "★…also when Obsidian shows it in a microtask");
+  const late=popout(); await wait(5); late.show(); a19.layoutDone(); await wait(5);
+  ok(!late._visible, "hidden start: a pop-out shown later is caught when the layout is ready");
+  const after=popout("now"); await wait(5);
+  ok(after._visible, "hidden start: a pop-out opened after the layout is ready is left alone");
+  p19.showWindow();
+  ok(now._visible && micro._visible && late._visible && now.shownInactive===1, "showing the window brings those pop-outs back, without focus");
+  p19.onunload();
+  const a19b=layoutApp(), p19b=await startHiddenNow(null, { inApp:a19b });
+  const last=popout("microtask"); a19b.layoutDone(); await wait(5);
+  ok(last.shown===1 && !last._visible, "hidden start: a pop-out opened just before the layout is ready is caught too"); p19b.onunload();
+  const a20=layoutApp(), p20=await startHiddenNow(null, { inApp:a20 }); p20.showWindow();
+  const wanted=popout("microtask"); await wait(5); a20.layoutDone(); await wait(5);
+  ok(wanted._visible, "window shown before the layout is ready: its pop-outs stay visible"); p20.onunload();
+  const a21=layoutApp(), p21=await startHiddenNow(null, { argv:["obsidian"], inApp:a21 });
+  const usual=popout("microtask"); await wait(5); a21.layoutDone(); await wait(5);
+  ok(usual._visible, "normal start: restored pop-outs stay visible"); p21.onunload();
+  const a21a=mkApp(app.vault), p21a=await startHiddenNow(null, { argv:["obsidian"], inApp:a21a }); await wait(5);
+  a21a.workspace.layoutReady=false; p21a.hideWindow(); a21a.workspace.layoutReady=true; const later=popout("now"); await wait(5);
+  ok(later._visible, "closed while switching workspaces: a pop-out opened later is left alone"); p21a.showWindow(); p21a.onunload();
+  const a21b=layoutApp(), p21b=await startHiddenNow(null, { argv:["obsidian"], inApp:a21b });
+  p21b.hideWindow(); const popLoading=popout("microtask"); await wait(5);
+  ok(!popLoading._visible, "closed while still loading: restored pop-outs go to the tray too"); p21b.showWindow();
+  ok(popLoading._visible, "…and come back with the window"); p21b.onunload();
+  let grace2=null; global.window.setTimeout=(fn)=>{ grace2=fn; return stubTimeout(()=>{},0); };
+  const a23=layoutApp(), p23=await startHiddenNow(null, { inApp:a23 }); global.window.setTimeout=stubTimeout; grace2();
+  const slow=popout("now"); await wait(5);
+  ok(!p23.startHiddenPending && !slow._visible, "guard over but the layout is still loading: pop-outs go to the tray"); p23.onunload();
+  const a22=layoutApp(), p22=await startHiddenNow(null, { inApp:a22 }); const trapped=popout("now"); await wait(5);
+  a22.workspace.floatingSplit={ children:[{ win:{ electronWindow:trapped } }] }; const wasHidden=!trapped._visible; p22.onunload(); a22.layoutDone(); await wait(5);
+  ok(wasHidden && trapped._visible, "unload before the layout is ready: no pop-out is left hidden");
+
   remoteStub.process = origRemoteProcess;
   resetStartHiddenConsumed();
 

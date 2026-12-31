@@ -21,6 +21,7 @@ A robust, modern reimplementation of the (now unmaintained) `obsidian-tray`, bui
 - **Run in background** — closing the window (X) hides Obsidian to the tray instead of quitting.
 - **Tray icon** — left-click toggles show/hide; right-click menu is headed by the vault name, then Show/Hide, Relaunch, Quit completely. Uses Obsidian's own app icon by default.
 - **Single-instance focus** — relaunching Obsidian while it's hidden in the tray restores the existing window instead of opening the vault switcher. (Toggle in settings.)
+- **Start hidden:** start Obsidian with `--hidden` (for example from a startup entry) and it goes straight to the tray (see [Starting in the tray](#starting-in-the-tray)).
 - **Quit completely / Relaunch** — from the tray icon's right-click menu.
 - **Tells your vaults apart** — with several vaults open you get one tray icon each; the tooltip and the right-click menu header both show that icon's vault name.
 - **Custom tray icon & tooltip** — `{{vault}}` is replaced with the vault name.
@@ -41,6 +42,20 @@ Settings → Community plugins.
 
 Close the window and Obsidian keeps running in the tray — and so does your sync. Click the tray icon to bring it back. To actually quit, right-click the tray icon and choose **Quit completely**. Quitting the app itself (Cmd+Q on macOS, logging out, shutting down) really quits too.
 
+## Starting in the tray
+
+Add `--hidden` to the command that starts Obsidian, for example in a shortcut in the Windows startup folder (use the path of your own installation):
+
+```
+"C:\Program Files\Obsidian\Obsidian.exe" --hidden
+```
+
+- Every vault that Obsidian restores at launch and that has this plugin turned on goes to the tray, together with its pop-out windows. Click a tray icon to open its vault.
+- The window may appear for a moment, because Obsidian shows it before plugins load.
+- Without the flag Obsidian opens as usual, and a vault you open yourself later stays visible.
+- Relaunching Obsidian keeps the flag, so it starts in the tray again.
+- You can change the flag or turn this off in the plugin settings. It needs the tray icon.
+
 ## Reporting a problem
 
 1. Turn on **Settings → Background Tray → Debug log**.
@@ -52,6 +67,7 @@ The log keeps the last 200 events (hide, show, quit, relaunch, errors, and wheth
 ## Unreleased
 
 - **Fix (#7): Cmd+Q, Log Out, Restart and Shut Down on macOS are no longer blocked.** Any quit of the app itself was treated like closing the window and cancelled. The same fix applies to Windows and Linux whenever Obsidian quits itself.
+- **New: start hidden in the tray.** Start Obsidian with `--hidden` and it goes straight to the tray (see [Starting in the tray](#starting-in-the-tray)). Thanks to [@LIPiston](https://github.com/LIPiston) ([#6](https://github.com/Synaphi/background-tray/pull/6)).
 - **New: Debug log** for bug reports. Off by default.
 
 ## What's new in 1.09.14
